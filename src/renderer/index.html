@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+<title>Apna Handoff</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<aside id="sidebar">
+  <h1>Apna Handoff</h1>
+  <p class="hint">Har account alag session me khulega. Login yahi andar karna hai, password app save nahi karta.</p>
+  <div id="account-list"></div>
+  <div class="add-row">
+    <input id="new-account-name" type="text" placeholder="Naya account naam, jaise Muse 1">
+    <button id="add-account" class="big">+ Account jodo</button>
+  </div>
+  <div class="side-actions">
+    <button id="reload">↻ Page dobara load</button>
+    <button id="home">⌂ Muse home</button>
+  </div>
+  <p class="warn">Main account mat daalna. Pehle 2 spare accounts se test karo.</p>
+</aside>
+
+<main id="stage">
+  <div id="empty-state">
+    <h2>Pehle account jodo bhai</h2>
+    <p>Left side naam likh kar "+ Account jodo" dabao. Phir yahan Muse khulega, wahi login kar lena. Dusra account jodoge to ek click me switch hoga, dobara login nahi mangega.</p>
+  </div>
+  <div id="webviews"></div>
+</main>
+
+<section id="panel">
+  <h2>Handoff Package</h2>
+  <p class="hint">Sirf LAST video wala kaam bharo — purani videos/baatein nahi.</p>
+
+  <label>Dusra account (jahan bhejna hai)
+    <select id="target-account"></select>
+  </label>
+  <label>Video ka topic
+    <input id="f-topic" type="text" placeholder="Jaise: papa-baby jalebi reel">
+  </label>
+  <label>Is video ke liye jo kuch bataya gaya (sab)
+    <textarea id="f-instructions" rows="4" placeholder="Prompt, character, style, voice ke rules — sab yahan"></textarea>
+  </label>
+  <label>Beech me bole gaye changes / corrections
+    <textarea id="f-changes" rows="3" placeholder="Jaise: awaaz aisi karo, scene aisa karo, ye badlo"></textarea>
+  </label>
+  <label>Script / workflow
+    <textarea id="f-script" rows="4" placeholder="Script, dialogue, workflow yahan"></textarea>
+  </label>
+  <label>Video kahan ruki / kya dikkat aayi
+    <textarea id="f-stopped" rows="2" placeholder="Jaise: limit aa gayi, video aadhi bani"></textarea>
+  </label>
+  <label>Aage kya karna hai
+    <textarea id="f-next" rows="2" placeholder="Khali chhoda to default line jayegi"></textarea>
+  </label>
+
+  <div id="file-groups"></div>
+
+  <button id="generate" class="big primary">Package banao</button>
+  <label>Package text (dekh kar badal bhi sakte ho)
+    <textarea id="preview" rows="10" placeholder="Package banao dabane par yahan text aayega"></textarea>
+  </label>
+  <div class="row">
+    <button id="copy" class="big">Copy karo</button>
+    <button id="save-folder" class="big">Folder save karo</button>
+  </div>
+  <button id="switch-paste" class="big primary">Switch + Paste karo</button>
+  <p class="hint">Send tum khud dabaaoge — auto-send band hai. Files attach karne ke liye package folder khulega, wahan se chat me attach kar lena.</p>
+  <div id="notice" role="status"></div>
+</section>
+
+<script src="renderer.js"></script>
+</body>
+</html>
