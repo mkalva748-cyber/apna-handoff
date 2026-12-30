@@ -1,0 +1,37 @@
+name: Build Windows Handoff Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Code lo
+        uses: actions/checkout@v4
+
+      - name: Node lagao
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Dependencies lagao
+        run: npm install
+
+      - name: Test chalao
+        run: npm test
+
+      - name: Windows .exe banao
+        run: npm run build:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: .exe download ke liye rakho
+        uses: actions/upload-artifact@v4
+        with:
+          name: apna-handoff-windows
+          path: dist/*.exe
+          if-no-files-found: error
