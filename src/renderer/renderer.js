@@ -71,6 +71,13 @@ function renderLog() {
     wrap.appendChild(d);
   }
 }
+function updateFolderButton() {
+  $("open-package-folder").disabled = !lastSavedFolder;
+}
+$("open-package-folder").onclick = async () => {
+  if (lastSavedFolder) await window.handoff.openFolder(lastSavedFolder);
+  else notice("Abhi koi package folder nahi bana bhai.");
+};
 function notice(msg) {
   const el = $("notice");
   el.textContent = msg;
@@ -209,7 +216,7 @@ const SCAN_SCRIPT = `(() => ({
   text: (document.body ? document.body.innerText : '').slice(-24000)
 }))()`;
 
-const EXTRACT_SCRIPT = `(() => {
+const EXTRACT_SCRIPT = `(async () => {
   const clean = (s) => (s || '').replace(/\\n{3,}/g, '\\n\\n').trim();
   const selectors = [
     '[data-message-author-role]', '[data-role]', 'article',
@@ -224,7 +231,6 @@ const EXTRACT_SCRIPT = `(() => {
     const t = clean(el.innerText);
     return r.width > 60 && t.length >= 2 && t.length < 8000;
   });
-  // Andar wala chhota hissa rakho, bahar wala dohra hatao.
   els = els.filter((el) => !els.some((o) => o !== el && el.contains(o) &&
     clean(o.innerText).length > clean(el.innerText).length * 0.6));
   let messages = els.map((el) => {
@@ -244,20 +250,143 @@ const EXTRACT_SCRIPT = `(() => {
       .map((el) => clean(el.innerText)).filter((t) => t.length >= 2);
     messages = [...new Set(blocks)].slice(-80).map((t) => ({ role: 'chat', text: t }));
   }
-  const images = [...document.querySelectorAll('img')]
-    .filter((im) => {
-      const r = im.getBoundingClientRect();
-      return /^https?:\\/\\//.test(im.currentSrc || im.src || '') &&
-        (im.naturalWidth >= 200 || r.width >= 90) && r.height >= 40;
-    })
-    .map((im) => ({ url: im.currentSrc || im.src, alt: im.alt || '' }));
-  const imgSeen = new Set();
-  return {
-    url: location.href,
-    messages,
-    images: images.filter((im) => !imgSeen.has(im.url) && imgSeen.add(im.url)).slice(0, 12)
+
+  // ---- Media: photo / video / audio page ke andar hi fetch karke base64 ----
+  // blob: aur data: URL bhi fetch se chalte hain. Avatar/logo/icon bahar.
+  const files = [];
+  const mediaNotes = [];
+  let totalChars = 0;
+  const TOTAL_CAP = 36 * 1024 * 1024;
+  const extOf = (mime, fallback) => {
+    const map = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp',
+      'image/gif': '.gif', 'video/mp4': '.mp4', 'video/webm': '.webm',
+      'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/wav': '.wav',
+      'audio/ogg': '.ogg', 'audio/webm': '.webm' };
+    return map[mime] || fallback;
   };
+  const blobToBase64 = (blob) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('file padh nahi paya'));
+    reader.readAsDataURL(blob);
+  });
+  const addFile = async (blob, baseName, kind, fallbackExt) => {
+    if (!blob || !blob.size) return false;
+    const base64 = await blobToBase64(blob);
+    if (totalChars + base64.length > TOTAL_CAP) {
+      mediaNotes.push(baseName + ' bahut badi thi, chhod di');
+      return false;
+    }
+    totalChars += base64.length;
+    files.push({ name: baseName + extOf(blob.type, fallbackExt), kind,
+      mime: blob.type || 'application/octet-stream', base64 });
+    return true;
+  };
+  const fetchBlob = async (url, maxBytes) => {
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    if (blob.size > maxBytes) throw new Error('file bahut badi (' +
+      Math.round(blob.size / 1048576) + ' MB)');
+    return blob;
+  };
+  const inChrome = (el) => !!el.closest('nav, aside, header, footer');
+
+  const imgEls = [...document.querySelectorAll('main img, [role="main"] img, img')]
+    .filter((im) => {
+      if (inChrome(im)) return false;
+      const src = im.currentSrc || im.src || '';
+      if (!src) return false;
+      if (/avatar|logo|icon|emoji|profile[-_ ]?pic/i.test(src + ' ' + (im.alt || ''))) return false;
+      const r = im.getBoundingClientRect();
+      return (im.naturalWidth >= 160 || r.width >= 90) && r.height >= 50;
+    });
+  const imgSeen = new Set();
+  const images = [];
+  for (const im of imgEls) {
+    const src = im.currentSrc || im.src;
+    if (imgSeen.has(src)) continue;
+    imgSeen.add(src);
+    if (/^https?:\\/\\//.test(src)) images.push({ url: src, alt: im.alt || '' });
+    if (files.filter((f) => f.kind === 'image').length >= 6) continue;
+    try {
+      const blob = await fetchBlob(src, 8 * 1024 * 1024);
+      if (/^image\\//.test(blob.type)) {
+        await addFile(blob, 'reference-' + (files.filter((f) => f.kind === 'image').length + 1),
+          'image', '.jpg');
+      }
+    } catch (e) {
+      mediaNotes.push('Ek photo nahi uth payi: ' + e.message);
+    }
+  }
+
+  // Video: last frame (canvas) + ho sake to video file bhi.
+  const videoEls = [...document.querySelectorAll('main video, [role="main"] video, video')]
+    .filter((v) => !inChrome(v)).slice(0, 2);
+  for (let i = 0; i < videoEls.length; i++) {
+    const v = videoEls[i];
+    try {
+      if (v.readyState < 1) {
+        await Promise.race([
+          new Promise((r) => v.addEventListener('loadedmetadata', r, { once: true })),
+          new Promise((r) => setTimeout(r, 4000)),
+        ]);
+      }
+      if (v.duration && isFinite(v.duration)) {
+        const wasPaused = v.paused;
+        v.pause();
+        await Promise.race([
+          new Promise((r) => {
+            v.addEventListener('seeked', r, { once: true });
+            v.currentTime = Math.max(0, v.duration - 0.15);
+          }),
+          new Promise((r) => setTimeout(r, 4000)),
+        ]);
+        const canvas = document.createElement('canvas');
+        canvas.width = v.videoWidth || 720;
+        canvas.height = v.videoHeight || 1280;
+        canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.88));
+        if (blob) await addFile(blob, 'last-frame-' + (i + 1), 'lastFrame', '.jpg');
+        if (!wasPaused) { try { v.play(); } catch (e) {} }
+      }
+    } catch (e) {
+      mediaNotes.push('Video ka last frame nahi bana: ' + e.message);
+    }
+    const vsrc = v.currentSrc || v.src || (v.querySelector('source') || {}).src || '';
+    if (vsrc) {
+      try {
+        const blob = await fetchBlob(vsrc, 20 * 1024 * 1024);
+        await addFile(blob, 'ruki-video-' + (i + 1), 'video', '.mp4');
+      } catch (e) {
+        mediaNotes.push('Video file nahi uth payi: ' + e.message);
+      }
+    } else if (v.poster) {
+      try {
+        const blob = await fetchBlob(v.poster, 8 * 1024 * 1024);
+        await addFile(blob, 'last-frame-' + (i + 1), 'lastFrame', '.jpg');
+      } catch (e) {}
+    }
+  }
+
+  // Audio: voice sample.
+  const audioEls = [...document.querySelectorAll('main audio, [role="main"] audio, audio')]
+    .filter((a) => !inChrome(a)).slice(0, 2);
+  for (let i = 0; i < audioEls.length; i++) {
+    const a = audioEls[i];
+    const asrc = a.currentSrc || a.src || (a.querySelector('source') || {}).src || '';
+    if (!asrc) continue;
+    try {
+      const blob = await fetchBlob(asrc, 10 * 1024 * 1024);
+      await addFile(blob, 'voice-sample-' + (i + 1), 'audio', '.mp3');
+    } catch (e) {
+      mediaNotes.push('Voice sample nahi utha: ' + e.message);
+    }
+  }
+
+  return { url: location.href, messages, images: images.slice(0, 12), files, mediaNotes };
 })()`;
+
 
 const NEW_CHAT_SCRIPT = `(() => {
   const els = [...document.querySelectorAll('button, a, [role="button"]')];
@@ -309,6 +438,87 @@ function pasteScript(text) {
     }
     return { ok: (composer.innerText || composer.textContent || '').includes(text.slice(0, 40)),
              method: 'contenteditable' };
+  })()`;
+}
+
+// Files ko dusre account ke composer me attach karo: pehle file input,
+// phir drop event, phir paste event — jo chale. Attach hua ya nahi,
+// file naam / preview dekh kar verify karo.
+function attachScript(files) {
+  return `(async () => {
+    const filesData = ${JSON.stringify(files)};
+    ${composerFinder()}
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const toFile = (f) => {
+      const bin = atob(f.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new File([bytes], f.name, { type: f.mime || 'application/octet-stream' });
+    };
+    let fileObjs;
+    try { fileObjs = filesData.map(toFile); }
+    catch (e) { return { ok: false, reason: 'file taiyaar nahi hui: ' + e.message }; }
+    const names = fileObjs.map((f) => f.name);
+    const previewCount = () => document.querySelectorAll(
+      '[class*="attach" i], [class*="upload" i], [class*="preview" i] img, [class*="thumbnail" i]'
+    ).length;
+    const before = previewCount();
+    const attached = () => {
+      const text = document.body ? document.body.innerText : '';
+      return names.some((n) => text.includes(n) || text.includes(n.replace(/\\.[^.]+$/, ''))) ||
+        previewCount() > before;
+    };
+    const errors = [];
+
+    // Tareeka 1: file input (chhupa hua bhi chalega)
+    try {
+      const inputs = [...document.querySelectorAll('input[type="file"]')];
+      const input = inputs.find((i) => /image|video|audio|\\*/.test(i.accept || '*')) || inputs[0];
+      if (input) {
+        const dt = new DataTransfer();
+        for (const f of fileObjs) dt.items.add(f);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(1500);
+        if (attached()) return { ok: true, method: 'file-input', names };
+        errors.push('file input se attach dikha nahi');
+      } else {
+        errors.push('file input nahi mila');
+      }
+    } catch (e) { errors.push('file input fail: ' + e.message); }
+
+    // Tareeka 2: composer par drop
+    if (composer) {
+      try {
+        const dt = new DataTransfer();
+        for (const f of fileObjs) dt.items.add(f);
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          const ev = new DragEvent(type, { bubbles: true, cancelable: true });
+          Object.defineProperty(ev, 'dataTransfer', { value: dt });
+          composer.dispatchEvent(ev);
+        }
+        await wait(1500);
+        if (attached()) return { ok: true, method: 'drop', names };
+        errors.push('drop se attach dikha nahi');
+      } catch (e) { errors.push('drop fail: ' + e.message); }
+
+      // Tareeka 3: composer me paste
+      try {
+        composer.focus();
+        const dt = new DataTransfer();
+        for (const f of fileObjs) dt.items.add(f);
+        const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'clipboardData', { value: dt });
+        composer.dispatchEvent(ev);
+        await wait(1500);
+        if (attached()) return { ok: true, method: 'paste', names };
+        errors.push('paste se attach dikha nahi');
+      } catch (e) { errors.push('paste fail: ' + e.message); }
+    } else {
+      errors.push('chat box nahi mila');
+    }
+    return { ok: false, reason: errors.join('; '), names };
   })()`;
 }
 
@@ -384,7 +594,7 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     log(`${reason} "${source.name}" ki chat padh raha hu…`, "work");
     const srcWv = ensureWebview(source);
     let extracted = null;
-    try { extracted = await exec(srcWv, EXTRACT_SCRIPT, 10000); } catch (e) {
+    try { extracted = await exec(srcWv, EXTRACT_SCRIPT, 45000); } catch (e) {
       log(`Chat padhne me dikkat: ${e.message}. Page text se package bana raha hu.`, "bad");
     }
     let messages = extracted?.messages || [];
@@ -396,29 +606,38 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
       } catch (_) {}
     }
     const images = extracted?.images || [];
-    const pkg = await window.handoff.autoBuildPackage({
+    const mediaFiles = Array.isArray(extracted?.files) ? extracted.files : [];
+    for (const note of extracted?.mediaNotes || []) log(note, "bad");
+    const countKind = (k) => mediaFiles.filter((f) => f.kind === k).length;
+    log(`Chat se mila: ${countKind("image")} photo, ${countKind("video")} video, ` +
+      `${countKind("lastFrame")} last frame, ${countKind("audio")} voice sample.`, "work");
+
+    const buildPkg = (attachedFiles, failedFiles) => window.handoff.autoBuildPackage({
       messages, images,
+      files: mediaFiles.map((f) => ({ name: f.name, kind: f.kind })),
+      attachedFiles, failedFiles,
       sourceAccountName: source.name,
       limitKind: limitKind || null,
       autoSend: settings.autoSend,
     });
-    log(`Package ban gaya: ${pkg.manifest.messageCount} message, ${images.length} photo mili` +
-      (pkg.manifest.boundaryFound ? " (sirf last video wala hissa)." : " (last video ki seema saaf nahi mili, aakhiri chat li)."), "work");
+    let pkg = await buildPkg([], []);
+    log(`Package ban gaya: sirf last video wala hissa (${pkg.manifest.messageCount} message, ` +
+      `${pkg.manifest.excludedCount} purane message kaate gaye` +
+      (pkg.manifest.boundaryFound ? ")." : ", seema saaf nahi mili isliye aakhiri hissa liya)."), "work");
 
+    let savedFolder = null;
     try {
       const saved = await window.handoff.autoSavePackage({
-        text: pkg.text, manifest: pkg.manifest, sourceAccountId: sourceId,
+        text: pkg.text, manifest: pkg.manifest, sourceAccountId: sourceId, files: mediaFiles,
       });
-      log(`Package save ho gaya. Photo download: ${saved.downloaded.length}` +
-        (saved.failed.length ? `, nahi hui: ${saved.failed.length} (package me link likha hai)` : "") + ".", "work");
+      savedFolder = saved.folder;
       lastSavedFolder = saved.folder;
+      updateFolderButton();
+      log(`Package folder save ho gaya: ${saved.downloaded.length} file andar` +
+        (saved.failed.length ? `, nahi hui: ${saved.failed.join(", ")}` : "") + ".", "work");
     } catch (e) {
       log(`Package folder save nahi hua: ${e.message}. Text phir bhi bhej raha hu.`, "bad");
     }
-
-    await window.handoff.copyText(pkg.text);
-    $("preview").value = pkg.text;
-    lastManifest = pkg.manifest;
 
     log(`"${target.name}" par ja raha hu, nayi chat khol raha hu…`, "work");
     switchTo(targetId);
@@ -430,6 +649,40 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     try { newChat = await exec(wv, NEW_CHAT_SCRIPT); } catch (_) {}
     log(newChat ? "Nayi chat khul gayi." : "Nayi chat ka button nahi mila — jo chat khuli hai usi me bhar raha hu, dekh lena.", newChat ? "work" : "bad");
     if (newChat) await sleep(1800);
+
+    // Pehle files attach karo, phir text — text me likha jayega kya attach hua.
+    // Auto-send tabhi hoga jab attach ho jaye ya koshish log ho jaye.
+    let attachedNames = [];
+    let failedNames = [];
+    if (mediaFiles.length) {
+      log(`${mediaFiles.length} file attach kar raha hu: ${mediaFiles.map((f) => f.name).join(", ")}`, "work");
+      let att = null;
+      try { att = await exec(wv, attachScript(mediaFiles), 30000); }
+      catch (e) { att = { ok: false, reason: e.message }; }
+      if (att?.ok) {
+        attachedNames = mediaFiles.map((f) => f.name);
+        log(`Files attach ho gayi (${att.method} tareeke se): ${attachedNames.join(", ")}`, "good");
+      } else {
+        failedNames = mediaFiles.map((f) => f.name);
+        log(`Files apne aap attach nahi hui. Wajah: ${att?.reason || "pata nahi chala"}. ` +
+          `Files package folder me hain — "Package folder kholo" button se khol kar haath se attach kar lena.`, "bad");
+        notice("Files attach nahi hui — wajah Activity log me hai.\nPackage folder khol kar files haath se attach kar lena.");
+      }
+    } else {
+      log("Chat se koi photo/video/audio nahi mila, sirf text jayega. Character photo ho to haath se attach karna.", "bad");
+    }
+
+    pkg = await buildPkg(attachedNames, failedNames);
+    if (savedFolder) {
+      try {
+        await window.handoff.autoSavePackage({
+          text: pkg.text, manifest: pkg.manifest, sourceAccountId: sourceId, folder: savedFolder,
+        });
+      } catch (_) {}
+    }
+    await window.handoff.copyText(pkg.text);
+    $("preview").value = pkg.text;
+    lastManifest = pkg.manifest;
 
     let pasted = null;
     for (let i = 0; i < 3 && !pasted?.ok; i++) {
@@ -444,8 +697,8 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     log("Package text chat box me bhar gaya.", "good");
 
     if (!settings.autoSend) {
-      log("Auto-send OFF hai — text bhar kar ruk gaya. Photo attach karke Send tum dabana.", "work");
-      notice("Package bhar gaya hai. Photo attach karke Send dabana.");
+      log("Auto-send OFF hai — text aur files bhar kar ruk gaya. Dekh kar Send tum dabana.", "work");
+      notice("Package bhar gaya hai. Dekh kar Send dabana.");
       return;
     }
     await sleep(700);
@@ -459,7 +712,8 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     let left = -1;
     try { left = await exec(wv, COMPOSER_LEN_SCRIPT); } catch (_) {}
     if (left === 0) {
-      log(`Ho gaya bhai — kaam "${source.name}" se "${target.name}" ki nayi chat me chala gaya aur Send bhi ho gaya. Photo attach karni ho to package folder me hai.`, "good");
+      log(`Ho gaya bhai — kaam "${source.name}" se "${target.name}" ki nayi chat me chala gaya, Send bhi ho gaya` +
+        (attachedNames.length ? `, ${attachedNames.length} file attach ke saath.` : ". Files attach nahi hui thi, package folder me hain."), "good");
     } else {
       log("Send dab gaya, par chat box khali confirm nahi hua — ek baar dekh lena message gaya ya nahi.", "bad");
     }
@@ -577,6 +831,7 @@ $("save-folder").onclick = async () => {
   const saved = await window.handoff.savePackageFolder({ text, manifest: lastManifest });
   if (!saved) { notice("Folder save nahi hua — koi folder chuna hi nahi."); return; }
   lastSavedFolder = saved.folder;
+  updateFolderButton();
   notice(`Package folder save ho gaya:\n${saved.folder}\nFiles copy hui: ${saved.copied.join(", ") || "koi nahi"}` +
     (saved.failed.length ? `\nCopy nahi hui: ${saved.failed.join(", ")}` : ""));
   await window.handoff.openFolder(saved.folder);
