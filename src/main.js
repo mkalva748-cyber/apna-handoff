@@ -5,7 +5,10 @@
 const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, session } = require("electron");
 const fs = require("fs");
 const path = require("path");
+let autoUpdater = null;
+try { ({ autoUpdater } = require("electron-updater")); } catch (_) { /* dev me nahi hoga */ }
 const { buildManualPackage } = require("./lib/package-text");
+const { detectLimit, extractUsage, buildAutoPackage } = require("./lib/auto-handoff");
 
 const MUSE_URL = "https://muse.ai";
 
@@ -45,14 +48,17 @@ const FILE_FILTERS = {
 
 function createWindow() {
   const win = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: 1500,
+    height: 950,
     title: "Apna Handoff",
+    backgroundColor: "#0b0d12",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
+      // User online na ho tab bhi auto handoff chale — background me dheema mat karo.
+      backgroundThrottling: false,
     },
   });
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
@@ -87,6 +93,56 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("package:build", (_e, input) => buildManualPackage(input || {}));
+
+  // ---- Auto handoff (v2) ----
+  // Page ka text renderer bhejta hai; limit/usage ka faisla yahan tested
+  // logic se hota hai. Koi cookie/password yahan bhi nahi aata.
+  ipcMain.handle("auto:analyze", (_e, pageText) => {
+    const text = String(pageText || "").slice(-30000);
+    return { limit: detectLimit(text), usage: extractUsage(text) };
+  });
+
+  ipcMain.handle("auto:build-package", (_e, input) => buildAutoPackage(input || {}));
+
+  // Auto package ko bina poochhe userData ke andar save karo, reference
+  // photos usi account ke session se download karke saath rakho.
+  // Download fail ho to naam failed me jayega, kaam rukega nahi.
+  ipcMain.handle("auto:save-package", async (_e, payload) => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const folder = path.join(app.getPath("userData"), "handoff-auto", `package-${stamp}`);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "handoff.txt"), String(payload?.text || ""), "utf8");
+
+    const downloaded = [];
+    const failed = [];
+    const images = Array.isArray(payload?.manifest?.images) ? payload.manifest.images : [];
+    const accountId = String(payload?.sourceAccountId || "");
+    const ses = /^[a-zA-Z0-9-]+$/.test(accountId)
+      ? session.fromPartition(`persist:account-${accountId}`)
+      : session.defaultSession;
+    for (let i = 0; i < images.length; i++) {
+      const url = images[i]?.url;
+      if (!/^https?:\/\//i.test(String(url || ""))) { failed.push(String(url || "?")); continue; }
+      try {
+        const res = await ses.fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const type = res.headers.get("content-type") || "";
+        const ext = type.includes("png") ? ".png" : type.includes("webp") ? ".webp"
+          : type.includes("gif") ? ".gif" : ".jpg";
+        const name = `reference-${i + 1}${ext}`;
+        fs.writeFileSync(path.join(folder, name), Buffer.from(await res.arrayBuffer()));
+        downloaded.push(name);
+      } catch (_) {
+        failed.push(url);
+      }
+    }
+    fs.writeFileSync(
+      path.join(folder, "manifest.json"),
+      JSON.stringify({ ...(payload?.manifest || {}), downloadedFiles: downloaded, failedDownloads: failed }, null, 2),
+      "utf8"
+    );
+    return { folder, downloaded, failed };
+  });
 
   ipcMain.handle("package:save-folder", async (event, payload) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -140,8 +196,43 @@ app.whenReady().then(() => {
   ipcMain.handle("folder:open", (_e, folder) => shell.openPath(String(folder || "")));
 
   ipcMain.handle("app:muse-url", () => MUSE_URL);
+  ipcMain.handle("app:version", () => app.getVersion());
 
+  // ---- In-app update (GitHub Releases se, electron-updater) ----
+  // Update sirf app ki files badalta hai; userData (accounts.json + har
+  // account ka persist session) waisa ka waisa rehta hai, isliye update
+  // ke baad bhi login bane rehte hain, dobara login nahi karna padta.
   createWindow();
+  const sendUpdate = (payload) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed()) w.webContents.send("update:event", payload);
+    }
+  };
+  if (autoUpdater && app.isPackaged) {
+    autoUpdater.autoDownload = true;       // naya version khud download ho
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on("checking-for-update", () => sendUpdate({ type: "checking" }));
+    autoUpdater.on("update-available", (info) => sendUpdate({ type: "available", version: info.version }));
+    autoUpdater.on("update-not-available", () => sendUpdate({ type: "none" }));
+    autoUpdater.on("download-progress", (p) => sendUpdate({ type: "progress", percent: Math.round(p.percent || 0) }));
+    autoUpdater.on("update-downloaded", (info) => sendUpdate({ type: "downloaded", version: info.version }));
+    autoUpdater.on("error", (err) => sendUpdate({ type: "error", message: String(err?.message || err).slice(0, 300) }));
+  }
+  ipcMain.handle("update:check", async () => {
+    if (!autoUpdater || !app.isPackaged) {
+      return { ok: false, reason: "Ye test/dev version hai — update sirf install kiye hue app me chalta hai." };
+    }
+    try {
+      await autoUpdater.checkForUpdates();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, reason: `Update check fail: ${String(e?.message || e).slice(0, 200)}` };
+    }
+  });
+  ipcMain.handle("update:install", () => {
+    if (autoUpdater && app.isPackaged) autoUpdater.quitAndInstall();
+    return true;
+  });
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

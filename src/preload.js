@@ -11,4 +11,11 @@ contextBridge.exposeInMainWorld("handoff", {
   copyText: (text) => ipcRenderer.invoke("clipboard:copy", text),
   openFolder: (folder) => ipcRenderer.invoke("folder:open", folder),
   museUrl: () => ipcRenderer.invoke("app:muse-url"),
+  autoAnalyze: (pageText) => ipcRenderer.invoke("auto:analyze", pageText),
+  autoBuildPackage: (input) => ipcRenderer.invoke("auto:build-package", input),
+  autoSavePackage: (payload) => ipcRenderer.invoke("auto:save-package", payload),
+  appVersion: () => ipcRenderer.invoke("app:version"),
+  checkUpdate: () => ipcRenderer.invoke("update:check"),
+  installUpdate: () => ipcRenderer.invoke("update:install"),
+  onUpdateEvent: (cb) => ipcRenderer.on("update:event", (_e, payload) => cb(payload)),
 });
