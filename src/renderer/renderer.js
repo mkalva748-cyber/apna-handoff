@@ -98,6 +98,81 @@ const handledLimit = {}; // accountId -> signature (ek hi limit par baar-baar na
 const scanHealth = {}; // accountId -> {fails, since, logged} — CHECK par atke nahi
 const lastHandoffAttempt = {}; // fail ho to 2 minute baad phir try
 
+
+// ---- Page poora khule: webview/guest size pakka karo ----
+// Bug: webview maximize se pehle ya chhupe hue (background account) bane to
+// guest page purane chhote viewport par atka rehta hai — composer upar chipka,
+// neeche bada kaala hissa. Isliye size pixel me pakka set karo, guest ko
+// resize jagao, aur scan me viewport naap kar khud theek karo.
+const VIEWPORT_SCRIPT = `(() => ({
+  innerWidth: window.innerWidth, innerHeight: window.innerHeight,
+  dpr: window.devicePixelRatio || 1,
+}))()`;
+const RESIZE_TRIGGER_SCRIPT = `(() => {
+  window.dispatchEvent(new Event('resize'));
+  if (window.visualViewport) window.visualViewport.dispatchEvent(new Event('resize'));
+  return { ok: true, innerWidth: window.innerWidth, innerHeight: window.innerHeight };
+})()`;
+const viewportFixAt = {}; // accountId -> aakhiri fix ka time (log spam rokne ke liye)
+
+function stageSize() {
+  const r = $("stage").getBoundingClientRect();
+  return { width: Math.round(r.width), height: Math.round(r.height) };
+}
+function forceWebviewSize(wv) {
+  const { width, height } = stageSize();
+  if (!wv || width < 50 || height < 50) return null;
+  for (const el of [$("webviews"), wv]) {
+    el.style.width = width + "px";
+    el.style.height = height + "px";
+  }
+  // 1px ka nudge: guest ko resize mehsoos ho, phir poora size wapas.
+  wv.style.height = (height - 1) + "px";
+  void wv.offsetHeight;
+  requestAnimationFrame(() => { wv.style.height = height + "px"; });
+  try { if (wv.setZoomFactor) wv.setZoomFactor(1); } catch (_) {}
+  return { width, height };
+}
+function viewportBad(vp, stage) {
+  return !!vp && (vp.innerHeight < stage.height * 0.6 || vp.innerWidth < stage.width * 0.6);
+}
+async function checkGuestViewport(account, wv, force = false) {
+  const stage = stageSize();
+  if (!wv || stage.width < 50 || stage.height < 50) return null;
+  let vp = null;
+  try { vp = await exec(wv, VIEWPORT_SCRIPT, 4000); } catch (_) { return null; }
+  const bad = viewportBad(vp, stage);
+  if (!bad && !force) return vp;
+  const now = Date.now();
+  if (!force && now - (viewportFixAt[account.id] || 0) < 30000) return vp;
+  viewportFixAt[account.id] = now;
+  forceWebviewSize(wv);
+  try { await exec(wv, RESIZE_TRIGGER_SCRIPT, 4000); } catch (_) {}
+  await sleep(500);
+  forceWebviewSize(wv);
+  let after = null;
+  try { after = await exec(wv, VIEWPORT_SCRIPT, 4000); } catch (_) {}
+  if (bad) {
+    const fixed = after && !viewportBad(after, stage);
+    log(`"${account.name}" ka page aadha khula tha (${vp.innerWidth}x${vp.innerHeight}, jagah ${stage.width}x${stage.height}) — poora karne ki koshish ki` +
+      (after ? `, ab ${after.innerWidth}x${after.innerHeight} hai.` : ".") +
+      (fixed ? "" : " Ab bhi chhota hai to Page check karo dabaa kar screenshot bhejo."),
+      fixed ? "good" : "bad");
+  }
+  return after || vp;
+}
+let resizeTimer = null;
+function onStageResize() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    for (const wv of webviews.values()) forceWebviewSize(wv);
+    const acc = accounts.find((a) => a.id === activeId);
+    if (acc) checkGuestViewport(acc, webviews.get(acc.id));
+  }, 150);
+}
+window.addEventListener("resize", onStageResize);
+if (window.ResizeObserver) new ResizeObserver(onStageResize).observe($("stage"));
+
 function ensureWebview(account) {
   let wv = webviews.get(account.id);
   if (wv) return wv;
@@ -107,7 +182,12 @@ function ensureWebview(account) {
   wv.setAttribute("src", museUrl);
   wv.setAttribute("allowpopups", "");
   wv.setAttribute("webpreferences", "backgroundThrottling=no");
-  wv.addEventListener("did-finish-load", () => setTimeout(scanAllAccounts, 800));
+  wv.addEventListener("dom-ready", () => { forceWebviewSize(wv); checkGuestViewport(account, wv); });
+  wv.addEventListener("did-finish-load", () => {
+    forceWebviewSize(wv);
+    checkGuestViewport(account, wv);
+    setTimeout(scanAllAccounts, 800);
+  });
   wv.addEventListener("did-fail-load", (e) => {
     if (e.errorCode && e.errorCode !== -3) {
       log(`"${account.name}" ka page load nahi hua (${e.errorDescription || e.errorCode}). Page dobara load dabao.`, "bad");
@@ -115,6 +195,7 @@ function ensureWebview(account) {
   });
   $("webviews").appendChild(wv);
   webviews.set(account.id, wv);
+  forceWebviewSize(wv);
   if (!statusById[account.id]) statusById[account.id] = { state: "unknown", usage: [] };
   return wv;
 }
@@ -202,6 +283,11 @@ function switchTo(id) {
   ensureWebview(acc);
   for (const [wid, wv] of webviews) wv.classList.toggle("active", wid === id);
   renderAccounts();
+  requestAnimationFrame(() => {
+    const wv = webviews.get(id);
+    forceWebviewSize(wv);
+    checkGuestViewport(acc, wv);
+  });
 }
 
 $("add-account").onclick = async () => {
@@ -223,7 +309,8 @@ $("home").onclick = () => { const wv = webviews.get(activeId); if (wv?.loadURL) 
 
 const SCAN_SCRIPT = `(() => ({
   url: location.href,
-  text: (document.body ? document.body.innerText : '').slice(-24000)
+  text: (document.body ? document.body.innerText : '').slice(-24000),
+  viewport: { innerWidth: window.innerWidth, innerHeight: window.innerHeight },
 }))()`;
 
 const EXTRACT_SCRIPT = `(async () => {
@@ -531,6 +618,8 @@ const PAGE_CHECK_SCRIPT = `(() => {
   const fileInputs = [...document.querySelectorAll('input[type="file"]')]
     .map((i) => i.accept || '(accept khaali)');
   return {
+    viewport: { innerWidth: window.innerWidth, innerHeight: window.innerHeight,
+      dpr: window.devicePixelRatio || 1 },
     url: location.origin + location.pathname,
     title: document.title.slice(0, 60),
     msgCounts,
@@ -881,12 +970,17 @@ $("page-check").onclick = async () => {
   if (!acc) { notice("Pehle account jodo bhai."); return; }
   log(`Page check chal raha hai — "${acc.name}"…`, "work");
   let r = null;
+  await checkGuestViewport(acc, ensureWebview(acc), true);
   try { r = await exec(ensureWebview(acc), PAGE_CHECK_SCRIPT, 10000); }
   catch (e) { log(`Page check fail: ${e.message}. Page dobara load karke phir try karo.`, "bad"); return; }
   const fmtMedia = (list) => list.length
     ? list.map((m) => `${m.dikh} (asli ${m.asli}, ${m.src}${m.srcset ? ", srcset" : ""}${m.alt ? ", alt: " + m.alt : ""})`).join(" | ")
     : "koi nahi";
   log(`Page check "${acc.name}": ${r.url} — page text ${r.bodyTextLen} akshar.`, "work");
+  const stg = stageSize();
+  log(`Page size: guest ${r.viewport ? r.viewport.innerWidth + "x" + r.viewport.innerHeight : "?"} (zoom/dpr ${r.viewport?.dpr || "?"}), jagah ${stg.width}x${stg.height}` +
+    (viewportBad(r.viewport, stg) ? " — PAGE AADHA HAI, fix try ho gaya, screenshot bhejo." : " — poora khula hai."),
+    viewportBad(r.viewport, stg) ? "bad" : "good");
   log("Message wale hisse: " + Object.entries(r.msgCounts).map(([k, v]) => `${k} = ${v}`).join(", "), "work");
   log(`Photo ${r.images.length}: ${fmtMedia(r.images)}`, r.images.length ? "work" : "bad");
   log(`Video ${r.videos.length}: ${fmtMedia(r.videos)}`, r.videos.length ? "work" : "bad");
@@ -925,6 +1019,7 @@ async function scanAllAccounts() {
         continue;
       }
       delete scanHealth[acc.id];
+      if (viewportBad(scan.viewport, stageSize())) checkGuestViewport(acc, wv);
       const { limit, usage } = await window.handoff.autoAnalyze(scan.text);
       const prev = statusById[acc.id] || { state: "unknown", usage: [] };
       const next = {
