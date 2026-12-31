@@ -43,7 +43,7 @@
     "test": "node --test",
     "build:release": "electron-builder --win nsis --publish always"
   },
-  "version": "0.3.4",
+  "version": "0.3.5",
   "author": "apna-handoff",
   "dependencies": {
     "electron-updater": "^6.3.9"
