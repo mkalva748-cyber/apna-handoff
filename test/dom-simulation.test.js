@@ -65,11 +65,22 @@ async function loadRendererScripts() {
   polyfill(win);
   win.handoff = {
     loadAccounts: async () => [], saveAccounts: async (a) => a,
-    museUrl: async () => "https://muse.ai", appVersion: async () => "0.3.2",
+    museUrl: async () => "https://muse.ai", appVersion: async () => "0.4.0",
     checkUpdate: async () => ({ ok: true }), onUpdateEvent: () => {},
+    // 0.4.0: page main process ke WebContentsView me hai — nakli IPC.
+    viewEnsure: async () => ({ ok: true, kind: "view", zoom: 1 }),
+    viewShow: async () => ({ ok: true }),
+    viewBounds: async (rect) => ({ ok: true, bounds: rect }),
+    viewRefreshBounds: async () => ({ ok: true }),
+    viewExec: async () => { throw new Error("qa me viewExec alag se lagta hai"); },
+    viewState: async () => ({ ok: true, loading: false, url: "https://muse.ai", zoom: 1 }),
+    viewReload: async () => true, viewLoadUrl: async () => true,
+    viewSetZoom: async (_id, factor) => ({ ok: true, zoom: factor }),
+    viewRemove: async () => true,
+    onViewEvent: () => {}, onNeedBounds: () => {},
   };
   let code = fs.readFileSync(path.join(APP, "src/renderer/renderer.js"), "utf8");
-  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, PAGE_CHECK_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, VIEWPORT_SCRIPT, RESIZE_TRIGGER_SCRIPT, pasteScript, attachScript, settings, stageSize, forceWebviewSize, viewportBad, checkGuestViewport, getActivity: () => activity };`;
+  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, PAGE_CHECK_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, VIEWPORT_SCRIPT, RESIZE_TRIGGER_SCRIPT, pasteScript, attachScript, settings, stageSize, stageRect, sendBounds, forceWebviewSize, viewportBad, checkGuestViewport, clampZoomLocal, stepZoomLocal, pages, zoomById, getActivity: () => activity };`;
   win.eval(code);
   await new Promise((r) => setTimeout(r, 50));
   return { scripts: win.__qa, win, close: () => win.close() };
@@ -240,20 +251,33 @@ test("nakli Muse page: limit -> sirf last video package -> attach/paste/send", a
   check("Resize trigger chala", rz.ok === true);
   check("Aadha viewport pehchana", S.viewportBad({ innerWidth: 1200, innerHeight: 200 }, { width: 1200, height: 900 }) === true);
   check("Poora viewport theek mana", S.viewportBad({ innerWidth: 1200, innerHeight: 900 }, { width: 1200, height: 900 }) === false);
-  // Nakli webview: pehle aadha (20px uncha), fix ke baad poora
+  // Nakli WebContentsView (IPC): pehle aadha (20px uncha), bounds refresh
+  // ke baad poora. Bounds renderer se main ko gaye ya nahi, ye bhi naapo.
   const stage = S.stageSize();
-  const fakeWv = renderer.win.document.createElement("div");
   let guestH = 20;
-  fakeWv.executeJavaScript = async (script) => {
-    if (script.includes("dispatchEvent")) { guestH = stage.height; return { ok: true }; }
+  let boundsSent = null, boundsRefreshed = false, zoomSet = null;
+  renderer.win.handoff.viewBounds = async (rect) => { boundsSent = rect; return { ok: true, bounds: rect }; };
+  renderer.win.handoff.viewRefreshBounds = async () => { boundsRefreshed = true; guestH = stage.height; return { ok: true }; };
+  renderer.win.handoff.viewSetZoom = async (_id, factor) => { zoomSet = factor; return { ok: true, zoom: factor }; };
+  renderer.win.handoff.viewExec = async (_id, script) => {
+    if (script.includes("dispatchEvent")) return { ok: true };
     return { innerWidth: stage.width, innerHeight: guestH, dpr: 1 };
   };
-  const afterFix = await S.checkGuestViewport({ id: "qa-acc", name: "QA" }, fakeWv, true);
+  S.pages.set("qa-acc", { kind: "view" });
+  const afterFix = await S.checkGuestViewport({ id: "qa-acc", name: "QA" }, true);
   check("Aadha page khud poora hua", afterFix && afterFix.innerHeight === stage.height, JSON.stringify(afterFix));
-  await new Promise((r) => setTimeout(r, 80)); // 1px nudge ke baad poora size agle frame me aata hai
-  check("Webview size pixel me pakka hua", fakeWv.style.width === stage.width + "px" && fakeWv.style.height === stage.height + "px",
-    fakeWv.style.width + "x" + fakeWv.style.height + " stage " + stage.width + "x" + stage.height);
+  check("Stage bounds main ko gaye", !!boundsSent && boundsSent.width === stage.width && boundsSent.height === stage.height,
+    JSON.stringify(boundsSent));
+  check("Bounds refresh hua", boundsRefreshed === true);
   check("Aadha page log me aaya", S.getActivity().some((a) => a.msg.includes("aadha khula tha")));
+  // Bounds se bhi poora na ho to zoom 0.6 fallback.
+  guestH = 20;
+  renderer.win.handoff.viewRefreshBounds = async () => ({ ok: true }); // is baar theek nahi hota
+  S.zoomById["qa-acc"] = 1;
+  await S.checkGuestViewport({ id: "qa-acc", name: "QA" }, true);
+  check("Phir bhi aadha to zoom 60% fallback", zoomSet === 0.6 && S.zoomById["qa-acc"] === 0.6, "zoom=" + zoomSet);
+  check("Zoom step/clamp sahi", S.stepZoomLocal(1, -1) === 0.9 && S.stepZoomLocal(0.4, -1) === 0.4 &&
+    S.stepZoomLocal(1.6, 1) === 1.6 && S.clampZoomLocal(0) === 1);
 
   renderer.close(); src.window.close(); tgt.window.close();
   assert.strictEqual(fail, 0, `${fail} simulation check fail hue`);
