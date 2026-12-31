@@ -28,7 +28,7 @@
   "main": "src/main.js",
   "name": "apna-handoff",
   "scripts": {
-    "build:win": "electron-builder --win nsis",
+    "build:win": "electron-builder --win nsis --publish never",
     "start": "electron .",
     "test": "node --test"
   },
