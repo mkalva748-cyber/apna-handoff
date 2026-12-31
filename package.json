@@ -15,13 +15,14 @@
     },
     "productName": "Apna Handoff",
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "signAndEditExecutable": false
     }
   },
   "description": "Apna handoff software: saare Muse accounts ek app me, last video ka package dusre account ki nayi chat me",
   "devDependencies": {
     "electron": "^31.0.0",
-    "electron-builder": "^24.13.3"
+    "electron-builder": "^26.0.12"
   },
   "license": "MIT",
   "main": "src/main.js",
@@ -31,5 +32,6 @@
     "start": "electron .",
     "test": "node --test"
   },
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "author": "apna-handoff"
 }
