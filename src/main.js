@@ -2,12 +2,19 @@
 // Password/cookie kabhi store nahi hota: login webview ke andar hota hai,
 // har account ka session alag partition me rehta hai.
 
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, session } = require("electron");
+const electron = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, session } = electron;
+// 0.4.0: beech wala Muse page <webview> se nahi, WebContentsView se khulta
+// hai — webview guest aadha (upar ~200px) atka rehta tha. Electron 31 me
+// WebContentsView hai; na mile to BrowserView, wo bhi na mile to renderer
+// purane webview par gir jayega (zoom 0.6 fallback ke saath).
+const ViewClass = electron.WebContentsView || electron.BrowserView || null;
 const fs = require("fs");
 const path = require("path");
 let autoUpdater = null;
 try { ({ autoUpdater } = require("electron-updater")); } catch (_) { /* dev me nahi hoga */ }
 const { buildManualPackage } = require("./lib/package-text");
+const { clampZoom, sanitizeBounds } = require("./lib/view-utils");
 const { detectLimit, extractUsage, buildAutoPackage } = require("./lib/auto-handoff");
 
 const MUSE_URL = "https://muse.ai";
@@ -46,6 +53,74 @@ const FILE_FILTERS = {
   otherFiles: [{ name: "Sab files", extensions: ["*"] }],
 };
 
+let mainWin = null;
+const accountViews = new Map(); // id -> { view, wc, zoom }
+let stageBounds = null;         // renderer se aaya stage rect (sanitized)
+let activeViewId = null;
+
+function applyBoundsToAll() {
+  if (!stageBounds) return;
+  for (const entry of accountViews.values()) {
+    try { entry.view.setBounds(stageBounds); } catch (_) {}
+  }
+}
+function applyVisibility() {
+  for (const [id, entry] of accountViews) {
+    try { entry.view.setVisible(id === activeViewId); } catch (_) {}
+  }
+}
+function sendViewEvent(payload) {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("view:event", payload);
+}
+function ensureAccountView(id) {
+  if (!ViewClass) return { ok: false, reason: "WebContentsView is Electron me nahi hai" };
+  if (!mainWin || mainWin.isDestroyed()) return { ok: false, reason: "window band hai" };
+  let entry = accountViews.get(id);
+  if (entry && !entry.wc.isDestroyed()) {
+    applyBoundsToAll(); applyVisibility();
+    return { ok: true, kind: "view", zoom: entry.zoom };
+  }
+  const view = new ViewClass({
+    webPreferences: {
+      // Wahi purana persist partition — login bane rahenge, dobara login nahi.
+      partition: `persist:account-${id}`,
+      backgroundThrottling: false,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  const wc = view.webContents;
+  entry = { view, wc, zoom: 1 };
+  accountViews.set(id, entry);
+  mainWin.contentView.addChildView(view);
+  if (stageBounds) view.setBounds(stageBounds);
+  applyVisibility();
+  // Login popup bhi usi account ke session me khule, alag nahi.
+  wc.setWindowOpenHandler(({ url }) => ({
+    action: "allow",
+    overrideBrowserWindowOptions: {
+      width: 520, height: 700, title: "Login",
+      webPreferences: { partition: `persist:account-${id}`, contextIsolation: true, nodeIntegration: false },
+    },
+  }));
+  wc.on("dom-ready", () => sendViewEvent({ id, type: "dom-ready" }));
+  wc.on("did-finish-load", () => sendViewEvent({ id, type: "did-finish-load" }));
+  wc.on("did-fail-load", (_e, errorCode, errorDescription) =>
+    sendViewEvent({ id, type: "did-fail-load", errorCode, errorDescription }));
+  wc.loadURL(MUSE_URL).catch(() => {});
+  return { ok: true, kind: "view", zoom: entry.zoom };
+}
+function removeAccountView(id) {
+  const entry = accountViews.get(id);
+  if (!entry) return false;
+  accountViews.delete(id);
+  if (activeViewId === id) activeViewId = null;
+  try { mainWin?.contentView.removeChildView(entry.view); } catch (_) {}
+  try { entry.wc.close(); } catch (_) {}
+  applyVisibility();
+  return true;
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500,
@@ -68,6 +143,24 @@ function createWindow() {
   // chhote size par banta hai aur guest page aadha (upar chipka) reh jata hai.
   win.maximize();
   win.once("ready-to-show", () => { win.show(); win.maximize(); });
+  mainWin = win;
+  // Window badi/chhoti ho to renderer stage ka naya rect bheje; tab tak
+  // purane bounds ko window ke andar clamp karke lagaye rakho.
+  const onWinResize = () => {
+    if (stageBounds) {
+      const [w, h] = win.getContentSize();
+      stageBounds = sanitizeBounds(stageBounds, { width: w, height: h }) || stageBounds;
+      applyBoundsToAll();
+    }
+    if (!win.isDestroyed()) win.webContents.send("view:need-bounds");
+  };
+  win.on("resize", onWinResize);
+  win.on("maximize", onWinResize);
+  win.on("unmaximize", onWinResize);
+  win.on("closed", () => {
+    for (const id of [...accountViews.keys()]) removeAccountView(id);
+    if (mainWin === win) mainWin = null;
+  });
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
   return win;
 }
@@ -75,6 +168,70 @@ function createWindow() {
 app.whenReady().then(() => {
   ipcMain.handle("accounts:load", () => loadAccounts());
   ipcMain.handle("accounts:save", (_e, accounts) => saveAccounts(accounts));
+
+  // ---- Account page (WebContentsView, main process me) ----
+  const validId = (id) => /^[a-zA-Z0-9-]+$/.test(String(id || ""));
+  ipcMain.handle("view:ensure", (_e, id) => {
+    if (!validId(id)) return { ok: false, reason: "galat account id" };
+    try { return ensureAccountView(String(id)); }
+    catch (e) { return { ok: false, reason: String(e?.message || e).slice(0, 200) }; }
+  });
+  ipcMain.handle("view:show", (_e, id) => {
+    activeViewId = validId(id) ? String(id) : null;
+    if (activeViewId) { try { ensureAccountView(activeViewId); } catch (_) {} }
+    applyBoundsToAll(); applyVisibility();
+    return { ok: true, active: activeViewId };
+  });
+  ipcMain.handle("view:bounds", (_e, rect) => {
+    if (!mainWin || mainWin.isDestroyed()) return { ok: false };
+    const [w, h] = mainWin.getContentSize();
+    const clean = sanitizeBounds(rect, { width: w, height: h });
+    if (!clean) return { ok: false, reason: "bounds theek nahi" };
+    stageBounds = clean;
+    applyBoundsToAll();
+    return { ok: true, bounds: clean };
+  });
+  // Bounds ko 1px hila kar wapas — guest ko resize pakka mehsoos ho.
+  ipcMain.handle("view:refresh-bounds", () => {
+    if (!stageBounds) return { ok: false };
+    for (const entry of accountViews.values()) {
+      try {
+        entry.view.setBounds({ ...stageBounds, height: Math.max(50, stageBounds.height - 1) });
+        entry.view.setBounds(stageBounds);
+      } catch (_) {}
+    }
+    return { ok: true, bounds: stageBounds };
+  });
+  ipcMain.handle("view:exec", async (_e, id, script) => {
+    const entry = accountViews.get(String(id));
+    if (!entry || entry.wc.isDestroyed()) throw new Error("page taiyaar nahi hai");
+    return entry.wc.executeJavaScript(String(script || ""), true);
+  });
+  ipcMain.handle("view:state", (_e, id) => {
+    const entry = accountViews.get(String(id));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    return { ok: true, loading: entry.wc.isLoading(), url: entry.wc.getURL(),
+      zoom: entry.zoom, bounds: stageBounds };
+  });
+  ipcMain.handle("view:reload", (_e, id) => {
+    const entry = accountViews.get(String(id));
+    if (entry && !entry.wc.isDestroyed()) entry.wc.reload();
+    return !!entry;
+  });
+  ipcMain.handle("view:load-url", (_e, id, url) => {
+    const entry = accountViews.get(String(id));
+    if (!entry || entry.wc.isDestroyed()) return false;
+    entry.wc.loadURL(String(url || MUSE_URL)).catch(() => {});
+    return true;
+  });
+  ipcMain.handle("view:set-zoom", (_e, id, factor) => {
+    const entry = accountViews.get(String(id));
+    if (!entry || entry.wc.isDestroyed()) return { ok: false };
+    entry.zoom = clampZoom(factor);
+    try { entry.wc.setZoomFactor(entry.zoom); } catch (_) {}
+    return { ok: true, zoom: entry.zoom };
+  });
+  ipcMain.handle("view:remove", (_e, id) => removeAccountView(String(id)));
 
   ipcMain.handle("account:clear-session", async (_e, id) => {
     if (!/^[a-zA-Z0-9-]+$/.test(String(id))) return false;

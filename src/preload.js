@@ -18,4 +18,17 @@ contextBridge.exposeInMainWorld("handoff", {
   checkUpdate: () => ipcRenderer.invoke("update:check"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
   onUpdateEvent: (cb) => ipcRenderer.on("update:event", (_e, payload) => cb(payload)),
+  // Account page ab main process ke WebContentsView me hai.
+  viewEnsure: (id) => ipcRenderer.invoke("view:ensure", id),
+  viewShow: (id) => ipcRenderer.invoke("view:show", id),
+  viewBounds: (rect) => ipcRenderer.invoke("view:bounds", rect),
+  viewRefreshBounds: () => ipcRenderer.invoke("view:refresh-bounds"),
+  viewExec: (id, script) => ipcRenderer.invoke("view:exec", id, script),
+  viewState: (id) => ipcRenderer.invoke("view:state", id),
+  viewReload: (id) => ipcRenderer.invoke("view:reload", id),
+  viewLoadUrl: (id, url) => ipcRenderer.invoke("view:load-url", id, url),
+  viewSetZoom: (id, factor) => ipcRenderer.invoke("view:set-zoom", id, factor),
+  viewRemove: (id) => ipcRenderer.invoke("view:remove", id),
+  onViewEvent: (cb) => ipcRenderer.on("view:event", (_e, payload) => cb(payload)),
+  onNeedBounds: (cb) => ipcRenderer.on("view:need-bounds", () => cb()),
 });
