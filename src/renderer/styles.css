@@ -110,8 +110,8 @@ button { font: inherit; }
 
 #stage { flex: 1; position: relative; min-width: 0; background: #0e1016; }
 #webviews, #webviews webview { position: absolute; inset: 0; width: 100%; height: 100%; }
-#webviews webview { display: none; }
-#webviews webview.active { display: flex; }
+#webviews webview { visibility: hidden; z-index: 0; } /* display:none se background page ka layout/text ruk sakta hai */
+#webviews webview.active { visibility: visible; z-index: 1; }
 #empty-state { padding: 60px 40px; max-width: 520px; }
 #empty-state h2 { font-size: 24px; margin: 0 0 10px; }
 #empty-state p { color: var(--muted); line-height: 1.65; }

@@ -95,6 +95,7 @@ async function persistAccounts() {
 // Har account ki sthiti: ok / limit / unknown + page se mila usage text.
 const statusById = {};
 const handledLimit = {}; // accountId -> signature (ek hi limit par baar-baar nahi)
+const lastHandoffAttempt = {}; // fail ho to 2 minute baad phir try
 
 function ensureWebview(account) {
   let wv = webviews.get(account.id);
@@ -231,6 +232,7 @@ const EXTRACT_SCRIPT = `(async () => {
     const t = clean(el.innerText);
     return r.width > 60 && t.length >= 2 && t.length < 8000;
   });
+  els.sort((a, b) => (a.compareDocumentPosition(b) & 4) ? -1 : 1);
   els = els.filter((el) => !els.some((o) => o !== el && el.contains(o) &&
     clean(o.innerText).length > clean(el.innerText).length * 0.6));
   let messages = els.map((el) => {
@@ -291,10 +293,25 @@ const EXTRACT_SCRIPT = `(async () => {
     return blob;
   };
   const inChrome = (el) => !!el.closest('nav, aside, header, footer');
+  // Sirf last video wale hisse ka media — purani photo/video na jaye.
+  let boundaryEl = null;
+  for (let i = els.length - 1; i >= 0; i--) {
+    const t = clean(els[i].innerText);
+    if (/weekly video|generation limit|usage limit|rate limit/i.test(t)) continue;
+    const hint = ((els[i].getAttribute('data-message-author-role') || '') + ' ' +
+      (els[i].getAttribute('data-role') || '') + ' ' + (els[i].className || '')).toLowerCase();
+    if (/assistant|model|bot/.test(hint)) continue;
+    if (/\\b(video|reel|clip|short)\\b[^\\n]{0,60}\\b(bna|bana|banao|banwa|create|make|kar de|chahiye)\\b/i.test(t) ||
+        /\\b(bna|bana|banao|banwa|create|make)\\b[^\\n]{0,40}\\b(video|reel|clip|short)\\b/i.test(t)) {
+      boundaryEl = els[i]; break;
+    }
+  }
+  const afterBoundary = (el) => !boundaryEl || boundaryEl === el ||
+    boundaryEl.contains(el) || !!(boundaryEl.compareDocumentPosition(el) & 4);
 
   const imgEls = [...document.querySelectorAll('main img, [role="main"] img, img')]
     .filter((im) => {
-      if (inChrome(im)) return false;
+      if (inChrome(im) || !afterBoundary(im)) return false;
       const src = im.currentSrc || im.src || '';
       if (!src) return false;
       if (/avatar|logo|icon|emoji|profile[-_ ]?pic/i.test(src + ' ' + (im.alt || ''))) return false;
@@ -322,7 +339,7 @@ const EXTRACT_SCRIPT = `(async () => {
 
   // Video: last frame (canvas) + ho sake to video file bhi.
   const videoEls = [...document.querySelectorAll('main video, [role="main"] video, video')]
-    .filter((v) => !inChrome(v)).slice(0, 2);
+    .filter((v) => !inChrome(v) && afterBoundary(v)).slice(0, 2);
   for (let i = 0; i < videoEls.length; i++) {
     const v = videoEls[i];
     try {
@@ -371,7 +388,7 @@ const EXTRACT_SCRIPT = `(async () => {
 
   // Audio: voice sample.
   const audioEls = [...document.querySelectorAll('main audio, [role="main"] audio, audio')]
-    .filter((a) => !inChrome(a)).slice(0, 2);
+    .filter((a) => !inChrome(a) && afterBoundary(a)).slice(0, 2);
   for (let i = 0; i < audioEls.length; i++) {
     const a = audioEls[i];
     const asrc = a.currentSrc || a.src || (a.querySelector('source') || {}).src || '';
@@ -396,7 +413,9 @@ const NEW_CHAT_SCRIPT = `(() => {
   });
   const label = (el) => (el.innerText || '') + ' ' +
     (el.getAttribute('aria-label') || '') + ' ' + (el.title || '');
-  const match = visible.find((el) => /new chat|nayi chat|new conversation/i.test(label(el)));
+  const match = visible.find((el) => /^\\s*(new chat|nayi chat|new conversation)\\s*$/i.test((el.innerText || '').trim()) ||
+      /^\\s*(new chat|nayi chat)\\s*$/i.test(el.getAttribute('aria-label') || '')) ||
+    visible.find((el) => /new chat|nayi chat|new conversation/i.test(label(el)));
   if (match) { match.click(); return true; }
   return false;
 })()`;
@@ -431,7 +450,13 @@ function pasteScript(text) {
       return { ok: composer.value === text, method: 'textarea' };
     }
     let done = false;
-    try { done = document.execCommand('insertText', false, text); } catch (e) {}
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(composer);
+      sel.removeAllRanges(); sel.addRange(range);
+      done = document.execCommand('insertText', false, text);
+    } catch (e) {}
     if (!done) {
       composer.textContent = text;
       composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
@@ -538,6 +563,7 @@ const SEND_SCRIPT = `(() => {
     // Chat box ke aas-paas ka aakhiri button aksar Send hota hai.
     const cr = composer.getBoundingClientRect();
     const near = buttons.filter((el) => {
+      if (/mic|voice|attach|upload|plus|photo|camera/.test(label(el))) return false;
       const r = el.getBoundingClientRect();
       return Math.abs(r.bottom - cr.bottom) < 90 && r.left > cr.left;
     }).sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
@@ -575,18 +601,19 @@ function waitForWebviewReady(wv, timeoutMs = 20000) {
 let autoBusy = false;
 
 function chooseTargetId(sourceId) {
-  const t = accounts.find((a) => a.id !== sourceId && statusById[a.id]?.state !== "limit");
+  const free = accounts.filter((a) => a.id !== sourceId && statusById[a.id]?.state !== "limit");
+  const t = free.find((a) => statusById[a.id]?.state === "ok") || free[0];
   return t ? t.id : null;
 }
 
 async function runAutoHandoff(sourceId, reason, limitKind) {
-  if (autoBusy) { log("Ek handoff pehle se chal raha hai, ye wala roka.", "bad"); return; }
+  if (autoBusy) { log("Ek handoff pehle se chal raha hai, ye wala roka.", "bad"); return false; }
   const source = accounts.find((a) => a.id === sourceId);
-  if (!source) return;
+  if (!source) return false;
   const targetId = chooseTargetId(sourceId);
   if (!targetId) {
     log(`"${source.name}" par limit hai, par dusra khali account nahi mila (sab limit par hain ya ek hi account hai). Account jodo ya limit reset ka wait karo.`, "bad");
-    return;
+    return false;
   }
   const target = accounts.find((a) => a.id === targetId);
   autoBusy = true;
@@ -692,21 +719,21 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     if (!pasted?.ok) {
       log(`Text apne aap nahi bhara (${pasted?.reason || "wajah nahi mili"}). Package copy ho gaya hai — chat box me Ctrl+V dabao, phir Send karo.`, "bad");
       notice("Auto paste nahi hua, package copy ho gaya hai.\nChat box me Ctrl+V dabao, phir Send karo.");
-      return;
+      return false;
     }
     log("Package text chat box me bhar gaya.", "good");
 
     if (!settings.autoSend) {
       log("Auto-send OFF hai — text aur files bhar kar ruk gaya. Dekh kar Send tum dabana.", "work");
       notice("Package bhar gaya hai. Dekh kar Send dabana.");
-      return;
+      return true;
     }
     await sleep(700);
     let sent = null;
     try { sent = await exec(wv, SEND_SCRIPT); } catch (e) { sent = { ok: false, reason: e.message }; }
     if (!sent?.ok) {
       log(`Send button nahi daba (${sent?.reason || "wajah nahi mili"}). Text bhara hua hai — Send tum dabana.`, "bad");
-      return;
+      return false;
     }
     await sleep(2500);
     let left = -1;
@@ -714,9 +741,10 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     if (left === 0) {
       log(`Ho gaya bhai — kaam "${source.name}" se "${target.name}" ki nayi chat me chala gaya, Send bhi ho gaya` +
         (attachedNames.length ? `, ${attachedNames.length} file attach ke saath.` : ". Files attach nahi hui thi, package folder me hain."), "good");
-    } else {
-      log("Send dab gaya, par chat box khali confirm nahi hua — ek baar dekh lena message gaya ya nahi.", "bad");
+      return true;
     }
+    log("Send dab gaya, par chat box khali confirm nahi hua — ek baar dekh lena message gaya ya nahi.", "bad");
+    return false;
   } finally {
     autoBusy = false;
   }
@@ -754,11 +782,16 @@ async function scanAllAccounts() {
       if (!limit.hit) { delete handledLimit[acc.id]; continue; }
       const signature = `${limit.signature}|${scan.url || ""}`;
       if (handledLimit[acc.id] === signature) continue;
+      if (Date.now() - (lastHandoffAttempt[acc.id] || 0) < 120000) continue;
       handledLimit[acc.id] = signature;
+      lastHandoffAttempt[acc.id] = Date.now();
       log(`"${acc.name}" par limit aa gaya: ${limit.snippet}`, "bad");
       if (settings.autoHandoff) {
         // Scan wala chakkar chhod kar handoff chalao.
-        setTimeout(() => runAutoHandoff(acc.id, "Limit aaya —", limit.kind), 300);
+        setTimeout(async () => {
+          const ok = await runAutoHandoff(acc.id, "Limit aaya —", limit.kind);
+          if (!ok) delete handledLimit[acc.id]; // 2 minute baad phir try hoga
+        }, 300);
       } else {
         log("Auto Handoff OFF hai, isliye khud nahi gaya. ON kar do ya haath se chalao.", "bad");
       }
@@ -894,7 +927,7 @@ if (window.handoff.onUpdateEvent) {
       log(`Update ${ev.version} download ho gaya. "Update lagao" dabao — login aur accounts bane rahenge, dobara login nahi karna padega.`, "good");
     }
     if (ev.type === "error") {
-      setUpdateStatus("Update me dikkat aayi, baad me phir try hoga.");
+      setUpdateStatus("Update me dikkat aayi: " + String(ev.message || "").slice(0, 160));
       log(`Update check fail: ${ev.message}`, "bad");
     }
   });
