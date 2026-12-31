@@ -31,7 +31,8 @@
   "description": "Apna handoff software v3: limit aate hi sirf last video ka saaf package photo/video ke saath dusre Muse account me, in-app update",
   "devDependencies": {
     "electron": "^31.0.0",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "jsdom": "^31.3.0"
   },
   "license": "MIT",
   "main": "src/main.js",
@@ -42,7 +43,7 @@
     "test": "node --test",
     "build:release": "electron-builder --win nsis --publish always"
   },
-  "version": "0.3.2",
+  "version": "0.3.3",
   "author": "apna-handoff",
   "dependencies": {
     "electron-updater": "^6.3.9"
