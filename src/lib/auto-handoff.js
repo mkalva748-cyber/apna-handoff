@@ -136,7 +136,11 @@ const VIDEO_INSTRUCTION_PATTERNS = [
 
 function isVideoInstruction(m) {
   if (detectLimit(m.text).hit) return false; // limit message khud boundary nahi
-  return m.role === "user" && VIDEO_INSTRUCTION_PATTERNS.some((re) => re.test(m.text));
+  if (!VIDEO_INSTRUCTION_PATTERNS.some((re) => re.test(m.text))) return false;
+  if (m.role === "user") return true;
+  // Asli page par role na mile to chhota instruction-jaisa message bhi
+  // boundary hai (lamba assistant plan/script boundary nahi banta).
+  return m.role === "chat" && m.text.length <= 220;
 }
 
 const SCRIPT_PATTERNS = [
@@ -172,8 +176,14 @@ function extractLastVideo(rawMessages) {
   const beforeLimitEnd = limitIndex >= 0 ? limitIndex : all.length;
 
   let start = -1;
+  // Pehle user ka instruction; role na mile tabhi chat wala chhota instruction.
   for (let i = beforeLimitEnd - 1; i >= 0; i--) {
-    if (isVideoInstruction(all[i])) { start = i; break; }
+    if (all[i].role === "user" && isVideoInstruction(all[i])) { start = i; break; }
+  }
+  if (start < 0) {
+    for (let i = beforeLimitEnd - 1; i >= 0; i--) {
+      if (isVideoInstruction(all[i])) { start = i; break; }
+    }
   }
   const boundaryFound = start >= 0;
   if (!boundaryFound) {
