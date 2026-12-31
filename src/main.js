@@ -64,8 +64,10 @@ function createWindow() {
       backgroundThrottling: false,
     },
   });
-  // Poori screen par khule — left panel kata hua na dikhe.
-  win.once("ready-to-show", () => { win.maximize(); win.show(); });
+  // Poori screen par khule — maximize loadFile se PEHLE, warna webview
+  // chhote size par banta hai aur guest page aadha (upar chipka) reh jata hai.
+  win.maximize();
+  win.once("ready-to-show", () => { win.show(); win.maximize(); });
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
   return win;
 }
