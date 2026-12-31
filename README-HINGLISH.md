@@ -71,3 +71,30 @@ Main account bilkul mat daalna pehle test me.
 ## Test jo yahan pass hue
 `npm test` — package text ke 6 test, sab pass. Saari JS files ki
 syntax check bhi pass.
+
+## v2 (0.2.0) — Auto Handoff + In-app Update
+
+- **Auto Handoff ON** ho to har account (background wala bhi) har 6 second
+  check hota hai. "You've reached your weekly video generation limit" jaisa
+  limit message dikhte hi software khud: last video ki chat padhta hai,
+  package banata hai (reference photo mile to download karke save karta hai),
+  dusre khali account me jata hai, nayi chat kholta hai, package bharta hai.
+- **Auto-send ON** (default) ho to Send bhi khud dabta hai. OFF karne par
+  text bhar kar ruk jata hai. Dono toggle left side bade saaf dikhte hain.
+- Har account card par **OK / LIMIT** badge aur page par dikhne wala asli
+  usage text (mile to) dikhta hai. Number khud nahi banaya jata.
+- **Activity log** me sab dikhta hai: kab limit aaya, package bana, dusre
+  account gaya, send hua ya kahan atka (wajah ke saath).
+- **In-app update:** naya version GitHub Release me aate hi app khud check
+  karke download kar leta hai (shuru me + har 6 ghante, ya "Update check
+  karo" button). "Update lagao" dabane par app restart hokar naya version
+  khulta hai. **Update ke baad bhi login aur accounts bane rahenge** —
+  dobara login nahi karna padega, kyunki login app ke userData me rehta
+  hai, update sirf app ki files badalta hai.
+- Dhyaan: v1 se v2 par pehli baar haath se install karna padega (v1 me
+  updater nahi tha). Uske baad ke saare update app ke andar hi honge.
+  Install karte time purana version uninstall mat karna — upar se install
+  karne se login bane rahenge.
+- PC + app chalu ho to user online na ho tab bhi auto handoff chalega.
+  App band ho ya PC sleep par ho to nahi chalega.
+- Manual package backup ke roop me right side neeche band (collapsible) hai.

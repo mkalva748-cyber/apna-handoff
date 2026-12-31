@@ -17,9 +17,17 @@
     "win": {
       "target": "nsis",
       "signAndEditExecutable": false
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "mkalva748-cyber",
+        "repo": "apna-handoff",
+        "releaseType": "release"
+      }
+    ]
   },
-  "description": "Apna handoff software: saare Muse accounts ek app me, last video ka package dusre account ki nayi chat me",
+  "description": "Apna handoff software v2: limit aate hi kaam khud dusre Muse account me, in-app update",
   "devDependencies": {
     "electron": "^31.0.0",
     "electron-builder": "^26.0.12"
@@ -30,8 +38,12 @@
   "scripts": {
     "build:win": "electron-builder --win nsis --publish never",
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "build:release": "electron-builder --win nsis --publish always"
   },
-  "version": "0.1.0",
-  "author": "apna-handoff"
+  "version": "0.2.0",
+  "author": "apna-handoff",
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  }
 }
