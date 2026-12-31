@@ -11,7 +11,8 @@
     "nsis": {
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "oneClick": false
+      "oneClick": false,
+      "artifactName": "Apna-Handoff-Setup-${version}.${ext}"
     },
     "productName": "Apna Handoff",
     "win": {
@@ -41,7 +42,7 @@
     "test": "node --test",
     "build:release": "electron-builder --win nsis --publish always"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "apna-handoff",
   "dependencies": {
     "electron-updater": "^6.3.9"
