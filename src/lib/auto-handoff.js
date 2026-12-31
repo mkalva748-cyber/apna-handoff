@@ -77,7 +77,9 @@ function extractUsage(pageText) {
  */
 function chooseTarget(accounts, statusById, sourceId) {
   const list = Array.isArray(accounts) ? accounts : [];
-  return list.find((a) => a.id !== sourceId && statusById?.[a.id]?.state !== "limit") || null;
+  const free = list.filter((a) => a.id !== sourceId && statusById?.[a.id]?.state !== "limit");
+  // Pehle pakka OK wala, phir unknown (login page par atka ho sakta hai).
+  return free.find((a) => statusById?.[a.id]?.state === "ok") || free[0] || null;
 }
 
 function clip(text, max) {
@@ -133,6 +135,7 @@ const VIDEO_INSTRUCTION_PATTERNS = [
 ];
 
 function isVideoInstruction(m) {
+  if (detectLimit(m.text).hit) return false; // limit message khud boundary nahi
   return m.role === "user" && VIDEO_INSTRUCTION_PATTERNS.some((re) => re.test(m.text));
 }
 
@@ -212,7 +215,8 @@ function buildAutoPackage(input = {}) {
       !/dusre (muse )?account par[^\n]{0,60}paste/i.test(m.text.slice(0, 200))
   );
   const statusMsg = picked.find(
-    (m) => m.role !== "user" && /limit[^\n]{0,40}(lagi|aa gayi|reset)/i.test(m.text.slice(0, 300))
+    (m) => m.role !== "user" && !isScriptMessage(m) &&
+      /limit[^\n]{0,40}(lagi|aa gayi|reset)/i.test(m.text.slice(0, 300))
   );
 
   const images = (Array.isArray(input.images) ? input.images : [])
@@ -284,8 +288,13 @@ function buildAutoPackage(input = {}) {
     "Upar wale instruction, changes aur script ke hisaab se wahi video poori banao. Kuch samajh na aaye to ek sawaal poochho, warna seedha kaam shuru karo."
   );
 
+  // Package ke andar asli system limit jumla na rahe, warna dusre account
+  // me package khud limit samajh kar dobara trigger ho sakta hai.
+  const safeText = lines.join("\n")
+    .replace(/you(?:'ve| have) reached your weekly video generation limit/gi, "weekly video limit aa gayi")
+    .replace(/weekly video generation limit/gi, "weekly video limit");
   return {
-    text: clip(lines.join("\n"), 24000),
+    text: clip(safeText, 24000),
     manifest: {
       createdAt: new Date().toISOString(),
       auto: true,
