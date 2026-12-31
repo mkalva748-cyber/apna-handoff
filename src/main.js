@@ -104,36 +104,72 @@ app.whenReady().then(() => {
 
   ipcMain.handle("auto:build-package", (_e, input) => buildAutoPackage(input || {}));
 
-  // Auto package ko bina poochhe userData ke andar save karo, reference
-  // photos usi account ke session se download karke saath rakho.
-  // Download fail ho to naam failed me jayega, kaam rukega nahi.
+  // Auto package ko bina poochhe userData ke andar save karo.
+  // v3: photo/video/audio page ke andar se base64 me aati hain, wahi
+  // folder me likhi jati hain. URL wali photo bhi session se download
+  // try hoti hai (backup). payload.folder diya ho to usi folder me
+  // final text/manifest update hota hai. Fail ho to naam failed me.
   ipcMain.handle("auto:save-package", async (_e, payload) => {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const folder = path.join(app.getPath("userData"), "handoff-auto", `package-${stamp}`);
+    const base = path.join(app.getPath("userData"), "handoff-auto");
+    let folder = String(payload?.folder || "");
+    if (!folder || !folder.startsWith(base)) {
+      folder = path.join(base, `package-${stamp}`);
+    }
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "handoff.txt"), String(payload?.text || ""), "utf8");
 
     const downloaded = [];
     const failed = [];
+    const safeName = (name, fallback) => {
+      const clean = path.basename(String(name || "")).replace(/[^\w.\- ]+/g, "_").trim();
+      return clean && clean !== "." && clean !== ".." ? clean : fallback;
+    };
+
+    // Page se aayi base64 files (reference photo, last frame, video, voice).
+    const mediaFiles = Array.isArray(payload?.files) ? payload.files : [];
+    for (let i = 0; i < mediaFiles.length; i++) {
+      const f = mediaFiles[i];
+      const name = safeName(f?.name, `file-${i + 1}`);
+      try {
+        const buf = Buffer.from(String(f?.base64 || ""), "base64");
+        if (!buf.length || buf.length > 30 * 1024 * 1024) throw new Error("size theek nahi");
+        fs.writeFileSync(path.join(folder, name), buf);
+        if (!downloaded.includes(name)) downloaded.push(name);
+      } catch (_) {
+        failed.push(name);
+      }
+    }
+
+    // URL wali photo jo base64 me nahi aayi, session se download try karo.
     const images = Array.isArray(payload?.manifest?.images) ? payload.manifest.images : [];
     const accountId = String(payload?.sourceAccountId || "");
     const ses = /^[a-zA-Z0-9-]+$/.test(accountId)
       ? session.fromPartition(`persist:account-${accountId}`)
       : session.defaultSession;
-    for (let i = 0; i < images.length; i++) {
-      const url = images[i]?.url;
-      if (!/^https?:\/\//i.test(String(url || ""))) { failed.push(String(url || "?")); continue; }
+    let urlIndex = 0;
+    for (const im of images) {
+      if (mediaFiles.some((f) => f.kind === "image")) break; // photo aa gayi, URL dobara nahi
+      const url = im?.url;
+      urlIndex++;
+      if (!/^https?:\/\//i.test(String(url || ""))) continue;
       try {
         const res = await ses.fetch(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const type = res.headers.get("content-type") || "";
         const ext = type.includes("png") ? ".png" : type.includes("webp") ? ".webp"
           : type.includes("gif") ? ".gif" : ".jpg";
-        const name = `reference-${i + 1}${ext}`;
+        const name = `reference-url-${urlIndex}${ext}`;
         fs.writeFileSync(path.join(folder, name), Buffer.from(await res.arrayBuffer()));
         downloaded.push(name);
       } catch (_) {
         failed.push(url);
+      }
+    }
+    // Folder me pehle se padi files bhi gin lo (final update wali call par).
+    for (const name of fs.readdirSync(folder)) {
+      if (name !== "handoff.txt" && name !== "manifest.json" && !downloaded.includes(name)) {
+        downloaded.push(name);
       }
     }
     fs.writeFileSync(
