@@ -69,10 +69,10 @@ async function loadRendererScripts() {
     checkUpdate: async () => ({ ok: true }), onUpdateEvent: () => {},
   };
   let code = fs.readFileSync(path.join(APP, "src/renderer/renderer.js"), "utf8");
-  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, PAGE_CHECK_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, pasteScript, attachScript, settings };`;
+  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, PAGE_CHECK_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, VIEWPORT_SCRIPT, RESIZE_TRIGGER_SCRIPT, pasteScript, attachScript, settings, stageSize, forceWebviewSize, viewportBad, checkGuestViewport, getActivity: () => activity };`;
   win.eval(code);
   await new Promise((r) => setTimeout(r, 50));
-  return { scripts: win.__qa, close: () => win.close() };
+  return { scripts: win.__qa, win, close: () => win.close() };
 }
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
@@ -229,6 +229,31 @@ test("nakli Muse page: limit -> sirf last video package -> attach/paste/send", a
     { a: { state: "limit" }, b: { state: "limit" } }, "a");
   check("Sab limit to null", none === null);
   check("User ki baat par trigger nahi", lib.detectLimit("bhai limit aa gayi hai video ki").hit === false);
+
+
+  // ---- Page poora khule: viewport / resize fix ----
+  const vp = src.window.eval(S.VIEWPORT_SCRIPT);
+  check("Viewport naapa gaya", typeof vp.innerWidth === "number" && typeof vp.innerHeight === "number", JSON.stringify(vp));
+  check("Page check me viewport aaya", !!pc.viewport && typeof pc.viewport.innerHeight === "number");
+  check("Scan me viewport aaya", !!scan.viewport && typeof scan.viewport.innerWidth === "number");
+  const rz = src.window.eval(S.RESIZE_TRIGGER_SCRIPT);
+  check("Resize trigger chala", rz.ok === true);
+  check("Aadha viewport pehchana", S.viewportBad({ innerWidth: 1200, innerHeight: 200 }, { width: 1200, height: 900 }) === true);
+  check("Poora viewport theek mana", S.viewportBad({ innerWidth: 1200, innerHeight: 900 }, { width: 1200, height: 900 }) === false);
+  // Nakli webview: pehle aadha (20px uncha), fix ke baad poora
+  const stage = S.stageSize();
+  const fakeWv = renderer.win.document.createElement("div");
+  let guestH = 20;
+  fakeWv.executeJavaScript = async (script) => {
+    if (script.includes("dispatchEvent")) { guestH = stage.height; return { ok: true }; }
+    return { innerWidth: stage.width, innerHeight: guestH, dpr: 1 };
+  };
+  const afterFix = await S.checkGuestViewport({ id: "qa-acc", name: "QA" }, fakeWv, true);
+  check("Aadha page khud poora hua", afterFix && afterFix.innerHeight === stage.height, JSON.stringify(afterFix));
+  await new Promise((r) => setTimeout(r, 80)); // 1px nudge ke baad poora size agle frame me aata hai
+  check("Webview size pixel me pakka hua", fakeWv.style.width === stage.width + "px" && fakeWv.style.height === stage.height + "px",
+    fakeWv.style.width + "x" + fakeWv.style.height + " stage " + stage.width + "x" + stage.height);
+  check("Aadha page log me aaya", S.getActivity().some((a) => a.msg.includes("aadha khula tha")));
 
   renderer.close(); src.window.close(); tgt.window.close();
   assert.strictEqual(fail, 0, `${fail} simulation check fail hue`);
