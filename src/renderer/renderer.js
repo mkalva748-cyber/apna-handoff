@@ -17,7 +17,31 @@ const FILE_GROUPS = [
 let accounts = [];
 let activeId = null;
 let museUrl = "https://muse.ai";
-const webviews = new Map();
+// 0.4.0: har account ka page main process ke WebContentsView me hai
+// (webview guest aadha atka rehta tha). WebContentsView na chale to hi
+// purana <webview> fallback banta hai, zoom 0.6 ke saath.
+// pages: id -> { kind: "view" } ya { kind: "webview", el }
+const pages = new Map();
+const zoomById = (() => {
+  try { return JSON.parse(localStorage.getItem("zoomById") || "{}"); } catch (_) { return {}; }
+})();
+function clampZoomLocal(f) {
+  const n = Number(f);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.min(1.6, Math.max(0.4, Math.round(n * 100) / 100));
+}
+function stepZoomLocal(current, dir) {
+  return clampZoomLocal(clampZoomLocal(current) + (dir < 0 ? -0.1 : 0.1));
+}
+function saveZoom(id, factor) {
+  zoomById[id] = clampZoomLocal(factor);
+  localStorage.setItem("zoomById", JSON.stringify(zoomById));
+  renderZoomLabel();
+}
+function renderZoomLabel() {
+  const el = $("zoom-label");
+  if (el) el.textContent = Math.round(clampZoomLocal(zoomById[activeId] || 1) * 100) + "%";
+}
 const pickedFiles = {};
 for (const [key] of FILE_GROUPS) pickedFiles[key] = [];
 let lastManifest = null;
@@ -99,11 +123,12 @@ const scanHealth = {}; // accountId -> {fails, since, logged} — CHECK par atke
 const lastHandoffAttempt = {}; // fail ho to 2 minute baad phir try
 
 
-// ---- Page poora khule: webview/guest size pakka karo ----
-// Bug: webview maximize se pehle ya chhupe hue (background account) bane to
-// guest page purane chhote viewport par atka rehta hai — composer upar chipka,
-// neeche bada kaala hissa. Isliye size pixel me pakka set karo, guest ko
-// resize jagao, aur scan me viewport naap kar khud theek karo.
+// ---- Page poora khule: bounds main process ko, viewport naap kar check ----
+// WebContentsView ke bounds stage ke rect se bante hain. Window resize /
+// maximize par main process "need-bounds" bhejta hai aur ResizeObserver bhi
+// hai, isliye bounds hamesha taaze rehte hain. Phir bhi guest aadha dikhe to
+// bounds refresh + resize trigger, aur aakhiri ilaaj zoom 0.6 (page chhota
+// hokar poora dikhta hai) — user +/− se khud bhi theek kar sakta hai.
 const VIEWPORT_SCRIPT = `(() => ({
   innerWidth: window.innerWidth, innerHeight: window.innerHeight,
   dpr: window.devicePixelRatio || 1,
@@ -119,85 +144,153 @@ function stageSize() {
   const r = $("stage").getBoundingClientRect();
   return { width: Math.round(r.width), height: Math.round(r.height) };
 }
-function forceWebviewSize(wv) {
-  const { width, height } = stageSize();
-  if (!wv || width < 50 || height < 50) return null;
-  for (const el of [$("webviews"), wv]) {
-    el.style.width = width + "px";
-    el.style.height = height + "px";
-  }
-  // 1px ka nudge: guest ko resize mehsoos ho, phir poora size wapas.
-  wv.style.height = (height - 1) + "px";
-  void wv.offsetHeight;
-  requestAnimationFrame(() => { wv.style.height = height + "px"; });
-  try { if (wv.setZoomFactor) wv.setZoomFactor(1); } catch (_) {}
-  return { width, height };
+function stageRect() {
+  const r = $("stage").getBoundingClientRect();
+  return { x: Math.round(r.left), y: Math.round(r.top),
+    width: Math.round(r.width), height: Math.round(r.height) };
+}
+let boundsTimer = null;
+function sendBounds() {
+  const rect = stageRect();
+  if (rect.width < 50 || rect.height < 50) return Promise.resolve(null);
+  return window.handoff.viewBounds(rect).catch(() => null);
+}
+function sendBoundsSoon() {
+  clearTimeout(boundsTimer);
+  boundsTimer = setTimeout(sendBounds, 60);
 }
 function viewportBad(vp, stage) {
   return !!vp && (vp.innerHeight < stage.height * 0.6 || vp.innerWidth < stage.width * 0.6);
 }
-async function checkGuestViewport(account, wv, force = false) {
+async function applyZoom(account, factor, why) {
+  const zoom = clampZoomLocal(factor);
+  saveZoom(account.id, zoom);
+  const page = pages.get(account.id);
+  try {
+    if (page?.kind === "webview" && page.el.setZoomFactor) page.el.setZoomFactor(zoom);
+    else await window.handoff.viewSetZoom(account.id, zoom);
+  } catch (_) {}
+  if (why) log(`"${account.name}" ka page size ${Math.round(zoom * 100)}% kar diya — ${why}`, "work");
+  return zoom;
+}
+async function checkGuestViewport(account, force = false) {
   const stage = stageSize();
-  if (!wv || stage.width < 50 || stage.height < 50) return null;
+  if (stage.width < 50 || stage.height < 50) return null;
   let vp = null;
-  try { vp = await exec(wv, VIEWPORT_SCRIPT, 4000); } catch (_) { return null; }
+  try { vp = await exec(account.id, VIEWPORT_SCRIPT, 4000); } catch (_) { return null; }
   const bad = viewportBad(vp, stage);
   if (!bad && !force) return vp;
   const now = Date.now();
   if (!force && now - (viewportFixAt[account.id] || 0) < 30000) return vp;
   viewportFixAt[account.id] = now;
-  forceWebviewSize(wv);
-  try { await exec(wv, RESIZE_TRIGGER_SCRIPT, 4000); } catch (_) {}
+  await sendBounds();
+  try { await window.handoff.viewRefreshBounds(); } catch (_) {}
+  const page = pages.get(account.id);
+  if (page?.kind === "webview") forceWebviewSize(page.el);
+  try { await exec(account.id, RESIZE_TRIGGER_SCRIPT, 4000); } catch (_) {}
   await sleep(500);
-  forceWebviewSize(wv);
   let after = null;
-  try { after = await exec(wv, VIEWPORT_SCRIPT, 4000); } catch (_) {}
+  try { after = await exec(account.id, VIEWPORT_SCRIPT, 4000); } catch (_) {}
+  if (bad && after && viewportBad(after, stage) && clampZoomLocal(zoomById[account.id] || 1) > 0.6) {
+    // Bounds se bhi poora na ho to page chhota karke poora dikhao.
+    await applyZoom(account, 0.6, "page aadha dikh raha tha, chhota karke poora kar diya. +/− button se badal sakte ho.");
+    await sleep(400);
+    try { after = await exec(account.id, VIEWPORT_SCRIPT, 4000); } catch (_) {}
+  }
   if (bad) {
     const fixed = after && !viewportBad(after, stage);
     log(`"${account.name}" ka page aadha khula tha (${vp.innerWidth}x${vp.innerHeight}, jagah ${stage.width}x${stage.height}) — poora karne ki koshish ki` +
       (after ? `, ab ${after.innerWidth}x${after.innerHeight} hai.` : ".") +
-      (fixed ? "" : " Ab bhi chhota hai to Page check karo dabaa kar screenshot bhejo."),
+      (fixed ? "" : " Ab bhi chhota hai to Page check karo dabaa kar screenshot bhejo, ya − button se page chhota karo."),
       fixed ? "good" : "bad");
   }
   return after || vp;
 }
 let resizeTimer = null;
 function onStageResize() {
+  sendBoundsSoon();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    for (const wv of webviews.values()) forceWebviewSize(wv);
     const acc = accounts.find((a) => a.id === activeId);
-    if (acc) checkGuestViewport(acc, webviews.get(acc.id));
-  }, 150);
+    if (acc) checkGuestViewport(acc);
+  }, 200);
 }
 window.addEventListener("resize", onStageResize);
 if (window.ResizeObserver) new ResizeObserver(onStageResize).observe($("stage"));
+if (window.handoff.onNeedBounds) window.handoff.onNeedBounds(sendBoundsSoon);
 
-function ensureWebview(account) {
-  let wv = webviews.get(account.id);
-  if (wv) return wv;
-  wv = document.createElement("webview");
-  // Har account ka alag persist session — login update ke baad bhi bana rehta hai.
-  wv.setAttribute("partition", `persist:account-${account.id}`);
-  wv.setAttribute("src", museUrl);
-  wv.setAttribute("allowpopups", "");
-  wv.setAttribute("webpreferences", "backgroundThrottling=no");
-  wv.addEventListener("dom-ready", () => { forceWebviewSize(wv); checkGuestViewport(account, wv); });
-  wv.addEventListener("did-finish-load", () => {
-    forceWebviewSize(wv);
-    checkGuestViewport(account, wv);
-    setTimeout(scanAllAccounts, 800);
-  });
-  wv.addEventListener("did-fail-load", (e) => {
-    if (e.errorCode && e.errorCode !== -3) {
-      log(`"${account.name}" ka page load nahi hua (${e.errorDescription || e.errorCode}). Page dobara load dabao.`, "bad");
+// Fallback webview ka size (sirf tab jab WebContentsView na chale).
+function forceWebviewSize(el) {
+  const { width, height } = stageSize();
+  if (!el || width < 50 || height < 50) return null;
+  for (const node of [$("webviews"), el]) {
+    node.style.width = width + "px";
+    node.style.height = height + "px";
+  }
+  el.style.height = (height - 1) + "px";
+  void el.offsetHeight;
+  requestAnimationFrame(() => { el.style.height = height + "px"; });
+  return { width, height };
+}
+
+async function ensurePage(account) {
+  let page = pages.get(account.id);
+  if (page) return page;
+  await sendBounds();
+  let res = null;
+  try { res = await window.handoff.viewEnsure(account.id); } catch (e) { res = { ok: false, reason: e.message }; }
+  if (res?.ok) {
+    page = { kind: "view" };
+    pages.set(account.id, page);
+    const zoom = clampZoomLocal(zoomById[account.id] || 1);
+    if (zoom !== 1) { try { await window.handoff.viewSetZoom(account.id, zoom); } catch (_) {} }
+  } else {
+    // Fallback: purana webview, page chhota (0.6) taaki poora dikhe.
+    log(`Naya page tareeka nahi chala (${res?.reason || "wajah nahi mili"}) — purane tareeke par gaya, page 60% size par poora dikhega.`, "bad");
+    const el = document.createElement("webview");
+    el.setAttribute("partition", `persist:account-${account.id}`);
+    el.setAttribute("src", museUrl);
+    el.setAttribute("allowpopups", "");
+    el.setAttribute("webpreferences", "backgroundThrottling=no");
+    el.addEventListener("dom-ready", () => {
+      forceWebviewSize(el);
+      try { el.setZoomFactor(clampZoomLocal(zoomById[account.id] || 0.6)); } catch (_) {}
+      checkGuestViewport(account);
+    });
+    el.addEventListener("did-finish-load", () => {
+      forceWebviewSize(el);
+      checkGuestViewport(account);
+      setTimeout(scanAllAccounts, 800);
+    });
+    el.addEventListener("did-fail-load", (e) => {
+      if (e.errorCode && e.errorCode !== -3) {
+        log(`"${account.name}" ka page load nahi hua (${e.errorDescription || e.errorCode}). Page dobara load dabao.`, "bad");
+      }
+    });
+    $("webviews").appendChild(el);
+    page = { kind: "webview", el };
+    pages.set(account.id, page);
+    if (!zoomById[account.id]) saveZoom(account.id, 0.6);
+    forceWebviewSize(el);
+  }
+  if (!statusById[account.id]) statusById[account.id] = { state: "unknown", usage: [] };
+  return page;
+}
+
+// Main process se page events (load hua / fail hua).
+if (window.handoff.onViewEvent) {
+  window.handoff.onViewEvent((ev) => {
+    const acc = accounts.find((a) => a.id === ev.id);
+    if (!acc) return;
+    if (ev.type === "dom-ready") checkGuestViewport(acc);
+    if (ev.type === "did-finish-load") {
+      checkGuestViewport(acc);
+      setTimeout(scanAllAccounts, 800);
+    }
+    if (ev.type === "did-fail-load" && ev.errorCode && ev.errorCode !== -3) {
+      log(`"${acc.name}" ka page load nahi hua (${ev.errorDescription || ev.errorCode}). Page dobara load dabao.`, "bad");
     }
   });
-  $("webviews").appendChild(wv);
-  webviews.set(account.id, wv);
-  forceWebviewSize(wv);
-  if (!statusById[account.id]) statusById[account.id] = { state: "unknown", usage: [] };
-  return wv;
 }
 
 function renderAccounts() {
@@ -245,8 +338,10 @@ function renderAccounts() {
       remove.textContent = "Hatao";
       remove.onclick = async () => {
         if (!confirm(`"${acc.name}" hata du? Is account ka login session bhi saaf ho jayega.`)) return;
-        const wv = webviews.get(acc.id);
-        if (wv) { wv.remove(); webviews.delete(acc.id); }
+        const page = pages.get(acc.id);
+        if (page?.kind === "webview") page.el.remove();
+        pages.delete(acc.id);
+        try { await window.handoff.viewRemove(acc.id); } catch (_) {}
         accounts = accounts.filter((a) => a.id !== acc.id);
         delete statusById[acc.id];
         if (activeId === acc.id) activeId = accounts[0]?.id || null;
@@ -276,17 +371,23 @@ function renderAccounts() {
   $("empty-state").style.display = accounts.length ? "none" : "block";
 }
 
-function switchTo(id) {
+async function switchTo(id) {
   const acc = accounts.find((a) => a.id === id);
   if (!acc) return;
   activeId = id;
-  ensureWebview(acc);
-  for (const [wid, wv] of webviews) wv.classList.toggle("active", wid === id);
   renderAccounts();
-  requestAnimationFrame(() => {
-    const wv = webviews.get(id);
-    forceWebviewSize(wv);
-    checkGuestViewport(acc, wv);
+  renderZoomLabel();
+  await sendBounds();
+  await ensurePage(acc);
+  try { await window.handoff.viewShow(id); } catch (_) {}
+  for (const [pid, page] of pages) {
+    if (page.kind === "webview") page.el.classList.toggle("active", pid === id);
+  }
+  requestAnimationFrame(async () => {
+    await sendBounds();
+    const page = pages.get(id);
+    if (page?.kind === "webview") forceWebviewSize(page.el);
+    checkGuestViewport(acc);
   });
 }
 
@@ -300,8 +401,27 @@ $("add-account").onclick = async () => {
   switchTo(acc.id);
   log(`"${name}" jud gaya. Beech wali screen me login kar lo — ek baar login, phir bana rahega.`, "good");
 };
-$("reload").onclick = () => { const wv = webviews.get(activeId); if (wv?.reload) wv.reload(); };
-$("home").onclick = () => { const wv = webviews.get(activeId); if (wv?.loadURL) wv.loadURL(museUrl); };
+$("reload").onclick = async () => {
+  const page = pages.get(activeId);
+  if (page?.kind === "webview") page.el.reload();
+  else { try { await window.handoff.viewReload(activeId); } catch (_) {} }
+};
+$("home").onclick = async () => {
+  const page = pages.get(activeId);
+  if (page?.kind === "webview") page.el.loadURL(museUrl);
+  else { try { await window.handoff.viewLoadUrl(activeId, museUrl); } catch (_) {} }
+};
+// Page size user ke haath me: − chhota, + bada, beech wala 100% par wapas.
+async function zoomActive(factor, why) {
+  const acc = accounts.find((a) => a.id === activeId);
+  if (!acc) { notice("Pehle account jodo bhai."); return; }
+  await ensurePage(acc);
+  await applyZoom(acc, factor, why);
+  setTimeout(() => checkGuestViewport(acc, true), 400);
+}
+$("zoom-out").onclick = () => zoomActive(stepZoomLocal(zoomById[activeId] || 1, -1), "tumne chhota kiya.");
+$("zoom-in").onclick = () => zoomActive(stepZoomLocal(zoomById[activeId] || 1, 1), "tumne bada kiya.");
+$("zoom-label").onclick = () => zoomActive(1, "100% par wapas kar diya.");
 
 // ---- Page ke andar chalne wale script (generic, TODO-TEST-ON-WINDOWS) ----
 // Muse ki website ka structure badle to ye hisse fix karne pad sakte hain.
@@ -790,21 +910,40 @@ const COMPOSER_LEN_SCRIPT = `(() => {
   return (composer.value || composer.innerText || composer.textContent || '').trim().length;
 })()`;
 
-function exec(wv, script, timeoutMs = 6000) {
+// Page ke andar script chalao — WebContentsView ho to main process se,
+// fallback webview ho to seedha element se. Dono ka jawab ek jaisa.
+async function exec(accountId, script, timeoutMs = 6000) {
+  const page = pages.get(accountId);
+  const run = page?.kind === "webview"
+    ? page.el.executeJavaScript(script)
+    : window.handoff.viewExec(accountId, script);
   return Promise.race([
-    wv.executeJavaScript(script),
+    run,
     sleep(timeoutMs).then(() => { throw new Error("page ne jawab nahi diya"); }),
   ]);
 }
-function waitForWebviewReady(wv, timeoutMs = 20000) {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
-    try { if (!wv.isLoading || !wv.isLoading()) return finish(true); }
-    catch (_) { return finish(true); }
-    wv.addEventListener("did-finish-load", () => finish(true), { once: true });
-    setTimeout(() => finish(false), timeoutMs);
-  });
+async function waitPageReady(accountId, timeoutMs = 20000) {
+  const page = pages.get(accountId);
+  if (page?.kind === "webview") {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+      try { if (!page.el.isLoading || !page.el.isLoading()) return finish(true); }
+      catch (_) { return finish(true); }
+      page.el.addEventListener("did-finish-load", () => finish(true), { once: true });
+      setTimeout(() => finish(false), timeoutMs);
+    });
+  }
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const st = await window.handoff.viewState(accountId);
+      if (!st?.ok) return false;
+      if (!st.loading) return true;
+    } catch (_) { return false; }
+    await sleep(400);
+  }
+  return false;
 }
 
 // ---- Auto handoff flow ----
@@ -829,15 +968,15 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
   autoBusy = true;
   try {
     log(`${reason} "${source.name}" ki chat padh raha hu…`, "work");
-    const srcWv = ensureWebview(source);
+    await ensurePage(source);
     let extracted = null;
-    try { extracted = await exec(srcWv, EXTRACT_SCRIPT, 45000); } catch (e) {
+    try { extracted = await exec(source.id, EXTRACT_SCRIPT, 45000); } catch (e) {
       log(`Chat padhne me dikkat: ${e.message}. Page text se package bana raha hu.`, "bad");
     }
     let messages = extracted?.messages || [];
     if (messages.length < 2) {
       try {
-        const scan = await exec(srcWv, SCAN_SCRIPT);
+        const scan = await exec(source.id, SCAN_SCRIPT);
         const tail = String(scan?.text || "").slice(-9000);
         if (tail.trim()) messages = [{ role: "chat", text: tail }];
       } catch (_) {}
@@ -877,13 +1016,12 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     }
 
     log(`"${target.name}" par ja raha hu, nayi chat khol raha hu…`, "work");
-    switchTo(targetId);
-    const wv = webviews.get(targetId);
-    await waitForWebviewReady(wv);
+    await switchTo(targetId);
+    await waitPageReady(targetId);
     await sleep(1000);
 
     let newChat = false, newChatMethod = null;
-    try { const r = await exec(wv, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; newChatMethod = r?.method; } catch (_) {}
+    try { const r = await exec(targetId, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; newChatMethod = r?.method; } catch (_) {}
     log(newChat ? `Nayi chat khul gayi (${newChatMethod || "button"}).` : "Nayi chat ka button nahi mila — jo chat khuli hai usi me bhar raha hu, dekh lena. Page check karo dabaa kar screenshot bhejo, selector pakka fix hoga.", newChat ? "work" : "bad");
     if (newChat) await sleep(1800);
 
@@ -894,7 +1032,7 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     if (mediaFiles.length) {
       log(`${mediaFiles.length} file attach kar raha hu: ${mediaFiles.map((f) => f.name).join(", ")}`, "work");
       let att = null;
-      try { att = await exec(wv, attachScript(mediaFiles), 30000); }
+      try { att = await exec(targetId, attachScript(mediaFiles), 30000); }
       catch (e) { att = { ok: false, reason: e.message }; }
       if (att?.ok) {
         attachedNames = mediaFiles.map((f) => f.name);
@@ -923,7 +1061,7 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
 
     let pasted = null;
     for (let i = 0; i < 3 && !pasted?.ok; i++) {
-      try { pasted = await exec(wv, pasteScript(pkg.text), 10000); } catch (e) { pasted = { ok: false, reason: e.message }; }
+      try { pasted = await exec(targetId, pasteScript(pkg.text), 10000); } catch (e) { pasted = { ok: false, reason: e.message }; }
       if (!pasted?.ok) await sleep(1500);
     }
     if (!pasted?.ok) {
@@ -940,14 +1078,14 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     }
     await sleep(700);
     let sent = null;
-    try { sent = await exec(wv, SEND_SCRIPT); } catch (e) { sent = { ok: false, reason: e.message }; }
+    try { sent = await exec(targetId, SEND_SCRIPT); } catch (e) { sent = { ok: false, reason: e.message }; }
     if (!sent?.ok) {
       log(`Send button nahi daba (${sent?.reason || "wajah nahi mili"}). Text bhara hua hai — Send tum dabana.`, "bad");
       return false;
     }
     await sleep(2500);
     let left = -1;
-    try { left = await exec(wv, COMPOSER_LEN_SCRIPT); } catch (_) {}
+    try { left = await exec(targetId, COMPOSER_LEN_SCRIPT); } catch (_) {}
     if (left === 0) {
       log(`Ho gaya bhai — kaam "${source.name}" se "${target.name}" ki nayi chat me chala gaya, Send bhi ho gaya` +
         (attachedNames.length ? `, ${attachedNames.length} file attach ke saath.` : ". Files attach nahi hui thi, package folder me hain."), "good");
@@ -970,8 +1108,9 @@ $("page-check").onclick = async () => {
   if (!acc) { notice("Pehle account jodo bhai."); return; }
   log(`Page check chal raha hai — "${acc.name}"…`, "work");
   let r = null;
-  await checkGuestViewport(acc, ensureWebview(acc), true);
-  try { r = await exec(ensureWebview(acc), PAGE_CHECK_SCRIPT, 10000); }
+  await ensurePage(acc);
+  await checkGuestViewport(acc, true);
+  try { r = await exec(acc.id, PAGE_CHECK_SCRIPT, 10000); }
   catch (e) { log(`Page check fail: ${e.message}. Page dobara load karke phir try karo.`, "bad"); return; }
   const fmtMedia = (list) => list.length
     ? list.map((m) => `${m.dikh} (asli ${m.asli}, ${m.src}${m.srcset ? ", srcset" : ""}${m.alt ? ", alt: " + m.alt : ""})`).join(" | ")
@@ -999,10 +1138,9 @@ async function scanAllAccounts() {
   scanning = true;
   try {
     for (const acc of accounts) {
-      const wv = webviews.get(acc.id);
-      if (!wv) continue;
+      if (!pages.has(acc.id)) continue;
       let scan = null, scanErr = null;
-      try { scan = await exec(wv, SCAN_SCRIPT, 5000); } catch (e) { scanErr = e; }
+      try { scan = await exec(acc.id, SCAN_SCRIPT, 5000); } catch (e) { scanErr = e; }
       if (!scan?.text) {
         const h = scanHealth[acc.id] || (scanHealth[acc.id] = { fails: 0, since: Date.now(), logged: false });
         h.fails++;
@@ -1019,7 +1157,7 @@ async function scanAllAccounts() {
         continue;
       }
       delete scanHealth[acc.id];
-      if (viewportBad(scan.viewport, stageSize())) checkGuestViewport(acc, wv);
+      if (viewportBad(scan.viewport, stageSize())) checkGuestViewport(acc);
       const { limit, usage } = await window.handoff.autoAnalyze(scan.text);
       const prev = statusById[acc.id] || { state: "unknown", usage: [] };
       const next = {
@@ -1132,16 +1270,15 @@ $("switch-paste").onclick = async () => {
     return;
   }
   await window.handoff.copyText(text);
-  switchTo(targetId);
-  const wv = webviews.get(targetId);
+  await switchTo(targetId);
   notice("Dusre account par switch ho gaya. Nayi chat khol kar text bhar raha hu…");
-  await waitForWebviewReady(wv);
+  await waitPageReady(targetId);
   await sleep(800);
   let newChat = false;
-  try { const r = await exec(wv, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; } catch (_) {}
+  try { const r = await exec(targetId, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; } catch (_) {}
   if (newChat) await sleep(1500);
   let result = null;
-  try { result = await exec(wv, pasteScript(text), 10000); } catch (_) {}
+  try { result = await exec(targetId, pasteScript(text), 10000); } catch (_) {}
   const fileNote = lastSavedFolder
     ? `\nFiles is folder se attach kar lena:\n${lastSavedFolder}`
     : "\nFiles attach karni hain to pehle Folder save karo.";
@@ -1196,9 +1333,11 @@ if (window.handoff.onUpdateEvent) {
   accounts = await window.handoff.loadAccounts();
   renderFileGroups();
   // Saare accounts peeche load kar do taaki background me bhi limit dikhe.
-  for (const acc of accounts) ensureWebview(acc);
+  await sendBounds();
+  for (const acc of accounts) await ensurePage(acc);
   renderAccounts();
-  if (accounts.length) switchTo(accounts[0].id);
+  renderZoomLabel();
+  if (accounts.length) await switchTo(accounts[0].id);
   setTimeout(scanAllAccounts, 4000);
   // Update khud check karo — shuru me aur phir har 6 ghante.
   setTimeout(() => window.handoff.checkUpdate().catch(() => {}), 8000);
