@@ -3,9 +3,6 @@ name: Build Windows Handoff
 on:
   workflow_dispatch:
 
-# Release banane ke liye write chahiye. Token Actions ka apna GITHUB_TOKEN
-# hai — user ko koi token banana nahi padta. Yahi env purani GH_TOKEN
-# wali galti ko rokta hai: publish ab jaan-bujh kar, token ke saath hota hai.
 permissions:
   contents: write
 
@@ -27,11 +24,18 @@ jobs:
       - name: Test chalao
         run: npm test
 
-      - name: Windows .exe banao aur GitHub Release me daalo
-        run: npm run build:release
+      - name: Windows .exe banao
+        run: npm run build:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: GitHub Release banao
+        shell: bash
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          gh release create "v$VERSION" dist/*.exe dist/*.blockmap dist/latest.yml --title "$VERSION" --notes "Apna Handoff $VERSION"
 
       - name: .exe download ke liye bhi rakho
         uses: actions/upload-artifact@v4
