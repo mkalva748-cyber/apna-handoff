@@ -69,7 +69,7 @@ async function loadRendererScripts() {
     checkUpdate: async () => ({ ok: true }), onUpdateEvent: () => {},
   };
   let code = fs.readFileSync(path.join(APP, "src/renderer/renderer.js"), "utf8");
-  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, pasteScript, attachScript, settings };`;
+  code += `\n;window.__qa = { SCAN_SCRIPT, EXTRACT_SCRIPT, NEW_CHAT_SCRIPT, PAGE_CHECK_SCRIPT, SEND_SCRIPT, COMPOSER_LEN_SCRIPT, pasteScript, attachScript, settings };`;
   win.eval(code);
   await new Promise((r) => setTimeout(r, 50));
   return { scripts: win.__qa, close: () => win.close() };
@@ -170,8 +170,32 @@ test("nakli Muse page: limit -> sirf last video package -> attach/paste/send", a
   // ---- Target page ----
   const tgt = new JSDOM(targetHtml, { url: "https://muse.ai/", runScripts: "dangerously", pretendToBeVisual: true });
   polyfill(tgt.window, {});
-  const newChat = tgt.window.eval(S.NEW_CHAT_SCRIPT);
-  check("Nayi chat button daba", newChat === true && tgt.window.__newChat === true);
+  const newChat = await tgt.window.eval(S.NEW_CHAT_SCRIPT);
+  check("Nayi chat button daba", newChat.ok === true && tgt.window.__newChat === true, newChat.method || "");
+
+  // Page check: ginti/label aaye, chat ka text na aaye
+  const pc = src.window.eval(S.PAGE_CHECK_SCRIPT);
+  check("Page check: photo gini gayi", pc.images.length >= 2, "images=" + pc.images.length);
+  check("Page check: video/audio gina gaya", pc.videos.length === 1 && pc.audios.length === 1);
+  check("Page check: button label mile", pc.buttons.includes("New chat"), pc.buttons.join("|"));
+  check("Page check: chat box mila", pc.composers.length === 1 && pc.composers[0].placeholder === "Message");
+  check("Page check: chat text log me nahi", !JSON.stringify(pc).includes("Cafe G13"));
+
+  // Chats button khol kar nayi chat (screenshot wala layout)
+  const chatsDom = new JSDOM(`<!DOCTYPE html><body><header>
+    <button id="chats">Chats</button><button>Call</button></header>
+    <main><textarea placeholder="Message"></textarea></main>
+    <script>
+      document.getElementById('chats').onclick = () => {
+        const b = document.createElement('button'); b.textContent = 'New chat';
+        b.onclick = () => { window.__new2 = true; };
+        document.body.appendChild(b);
+      };
+    <\/script></body>`, { url: "https://muse.ai/", runScripts: "dangerously", pretendToBeVisual: true });
+  polyfill(chatsDom.window, {});
+  const nc2 = await chatsDom.window.eval(S.NEW_CHAT_SCRIPT);
+  check("Chats khol kar nayi chat mili", nc2.ok === true && chatsDom.window.__new2 === true, nc2.method || "");
+  chatsDom.window.close();
 
   for (const inp of tgt.window.document.querySelectorAll('input[type=file]')) {
     let stored = [];

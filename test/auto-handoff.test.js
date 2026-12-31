@@ -160,3 +160,14 @@ test("v3: extractLastVideo limit ke baad ka script rakhta hai", () => {
   assert.ok(!seg.messages.some((m) => /Cafe/.test(m.text)));
   assert.ok(seg.limitText && /weekly video generation limit/.test(seg.limitText));
 });
+
+test("v0.3.4: role na mile to chhota video instruction boundary hai", () => {
+  const pkg = buildAutoPackage({ messages: [
+    { role: "chat", text: "purani baat cafe wali" },
+    { role: "chat", text: "bhai video bna kar de ganganagar par" },
+    { role: "chat", text: "You've reached your weekly video generation limit. Upgrade now to create more videos." },
+  ]});
+  assert.equal(pkg.manifest.boundaryFound, true);
+  assert.doesNotMatch(pkg.text, /purani baat/);
+  assert.match(pkg.text, /ganganagar par/);
+});
