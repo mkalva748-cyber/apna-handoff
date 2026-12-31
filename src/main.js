@@ -245,7 +245,8 @@ app.whenReady().then(() => {
     }
   };
   if (autoUpdater && app.isPackaged) {
-    autoUpdater.autoDownload = true;       // naya version khud download ho
+    autoUpdater.autoDownload = true;
+    autoUpdater.disableDifferentialDownload = true; // poora download, blockmap par nirbhar nahi       // naya version khud download ho
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.on("checking-for-update", () => sendUpdate({ type: "checking" }));
     autoUpdater.on("update-available", (info) => sendUpdate({ type: "available", version: info.version }));
