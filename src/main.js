@@ -50,6 +50,9 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 1500,
     height: 950,
+    minWidth: 900,
+    minHeight: 600,
+    show: false,
     title: "Apna Handoff",
     backgroundColor: "#0b0d12",
     webPreferences: {
@@ -61,6 +64,8 @@ function createWindow() {
       backgroundThrottling: false,
     },
   });
+  // Poori screen par khule — left panel kata hua na dikhe.
+  win.once("ready-to-show", () => { win.maximize(); win.show(); });
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
   return win;
 }
