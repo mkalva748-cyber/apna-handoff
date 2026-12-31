@@ -95,6 +95,7 @@ async function persistAccounts() {
 // Har account ki sthiti: ok / limit / unknown + page se mila usage text.
 const statusById = {};
 const handledLimit = {}; // accountId -> signature (ek hi limit par baar-baar nahi)
+const scanHealth = {}; // accountId -> {fails, since, logged} — CHECK par atke nahi
 const lastHandoffAttempt = {}; // fail ho to 2 minute baad phir try
 
 function ensureWebview(account) {
@@ -106,6 +107,12 @@ function ensureWebview(account) {
   wv.setAttribute("src", museUrl);
   wv.setAttribute("allowpopups", "");
   wv.setAttribute("webpreferences", "backgroundThrottling=no");
+  wv.addEventListener("did-finish-load", () => setTimeout(scanAllAccounts, 800));
+  wv.addEventListener("did-fail-load", (e) => {
+    if (e.errorCode && e.errorCode !== -3) {
+      log(`"${account.name}" ka page load nahi hua (${e.errorDescription || e.errorCode}). Page dobara load dabao.`, "bad");
+    }
+  });
   $("webviews").appendChild(wv);
   webviews.set(account.id, wv);
   if (!statusById[account.id]) statusById[account.id] = { state: "unknown", usage: [] };
@@ -133,11 +140,13 @@ function renderAccounts() {
     card.appendChild(top);
     const usage = document.createElement("div");
     usage.className = "account-usage";
+    // Card par chat ka text kabhi nahi — sirf saaf sthiti.
     usage.textContent = st.state === "limit"
-      ? (st.limitSnippet || "Limit aa gaya hai")
+      ? "Limit aa gaya hai" + (st.usage?.length ? " · " + st.usage.join(" · ") : "")
       : st.usage && st.usage.length
         ? st.usage.join(" · ")
-        : st.state === "ok" ? "Limit nahi dikha — kaam chal sakta hai" : "Page load ho raha hai…";
+        : st.state === "ok" ? "Limit nahi dikha — kaam chal sakta hai"
+        : (st.note || "Page load ho raha hai…");
     card.appendChild(usage);
     card.onclick = () => switchTo(acc.id);
     list.appendChild(card);
@@ -300,7 +309,8 @@ const EXTRACT_SCRIPT = `(async () => {
     if (/weekly video|generation limit|usage limit|rate limit/i.test(t)) continue;
     const hint = ((els[i].getAttribute('data-message-author-role') || '') + ' ' +
       (els[i].getAttribute('data-role') || '') + ' ' + (els[i].className || '')).toLowerCase();
-    if (/assistant|model|bot/.test(hint)) continue;
+    if (/assistant|model|bot/.test(hint) && !/user|human/.test(hint)) continue;
+    if (t.length > 300) continue;
     if (/\\b(video|reel|clip|short)\\b[^\\n]{0,60}\\b(bna|bana|banao|banwa|create|make|kar de|chahiye)\\b/i.test(t) ||
         /\\b(bna|bana|banao|banwa|create|make)\\b[^\\n]{0,40}\\b(video|reel|clip|short)\\b/i.test(t)) {
       boundaryEl = els[i]; break;
@@ -309,19 +319,38 @@ const EXTRACT_SCRIPT = `(async () => {
   const afterBoundary = (el) => !boundaryEl || boundaryEl === el ||
     boundaryEl.contains(el) || !!(boundaryEl.compareDocumentPosition(el) & 4);
 
+  // Photo ke saare pate: currentSrc, src, srcset (sabse badi), data-src.
+  const bestSrc = (im) => {
+    const set = im.getAttribute('srcset') || im.getAttribute('data-srcset') || '';
+    let best = '', bestW = 0;
+    for (const part of set.split(',')) {
+      const bits = part.trim().split(/\\s+/);
+      const w = parseInt((bits[1] || '').replace(/[^0-9]/g, ''), 10) || 0;
+      if (bits[0] && w >= bestW) { best = bits[0]; bestW = w; }
+    }
+    return best || im.currentSrc || im.src ||
+      im.getAttribute('data-src') || im.getAttribute('data-original') || '';
+  };
+  const isAvatar = (im, src) => {
+    if (/avatar|logo|icon|emoji|profile[-_ ]?pic/i.test(src + ' ' + (im.alt || '') + ' ' + (im.className || ''))) return true;
+    const r = im.getBoundingClientRect();
+    // Chhoti chaukor photo aksar avatar hoti hai; badi/chaudi photo reference hai.
+    return r.width > 0 && r.width <= 64 && Math.abs(r.width - r.height) < 8 &&
+      (im.naturalWidth || 0) <= 160;
+  };
   const imgEls = [...document.querySelectorAll('main img, [role="main"] img, img')]
     .filter((im) => {
       if (inChrome(im) || !afterBoundary(im)) return false;
-      const src = im.currentSrc || im.src || '';
-      if (!src) return false;
-      if (/avatar|logo|icon|emoji|profile[-_ ]?pic/i.test(src + ' ' + (im.alt || ''))) return false;
+      const src = bestSrc(im);
+      if (!src || isAvatar(im, src)) return false;
       const r = im.getBoundingClientRect();
-      return (im.naturalWidth >= 160 || r.width >= 90) && r.height >= 50;
+      // Chhoti reference photo bhi gino (thumbnail ho sakti hai).
+      return (im.naturalWidth >= 48 || r.width >= 40) && (r.height >= 30 || im.naturalHeight >= 48);
     });
   const imgSeen = new Set();
   const images = [];
   for (const im of imgEls) {
-    const src = im.currentSrc || im.src;
+    const src = bestSrc(im);
     if (imgSeen.has(src)) continue;
     imgSeen.add(src);
     if (/^https?:\\/\\//.test(src)) images.push({ url: src, alt: im.alt || '' });
@@ -331,9 +360,29 @@ const EXTRACT_SCRIPT = `(async () => {
       if (/^image\\//.test(blob.type)) {
         await addFile(blob, 'reference-' + (files.filter((f) => f.kind === 'image').length + 1),
           'image', '.jpg');
+      } else {
+        mediaNotes.push('Photo mili par image nahi nikli (' + (blob.type || 'type nahi') + ')');
       }
     } catch (e) {
       mediaNotes.push('Ek photo nahi uth payi: ' + e.message);
+    }
+  }
+  // Background-image wali photo (div par lagi ho to).
+  if (!files.some((f) => f.kind === 'image')) {
+    const bgEls = [...document.querySelectorAll('main div, [role="main"] div')].slice(0, 400);
+    for (const el of bgEls) {
+      if (inChrome(el) || !afterBoundary(el)) continue;
+      const bg = (el.style && el.style.backgroundImage) || '';
+      const m = bg.match(/url\(["']?([^"')]+)["']?\)/);
+      if (!m || /avatar|logo|icon/i.test(m[1]) || imgSeen.has(m[1])) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 60) continue;
+      imgSeen.add(m[1]);
+      try {
+        const blob = await fetchBlob(m[1], 8 * 1024 * 1024);
+        if (/^image\\//.test(blob.type) &&
+            await addFile(blob, 'reference-' + (files.filter((f) => f.kind === 'image').length + 1), 'image', '.jpg')) break;
+      } catch (e) { mediaNotes.push('Background photo nahi uthi: ' + e.message); }
     }
   }
 
@@ -405,19 +454,90 @@ const EXTRACT_SCRIPT = `(async () => {
 })()`;
 
 
-const NEW_CHAT_SCRIPT = `(() => {
-  const els = [...document.querySelectorAll('button, a, [role="button"]')];
-  const visible = els.filter((el) => {
+const NEW_CHAT_SCRIPT = `(async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const label = (el) => ((el.innerText || '') + ' ' +
+    (el.getAttribute('aria-label') || '') + ' ' + (el.title || '')).trim();
+  const visibleBtns = () => [...document.querySelectorAll('button, a, [role="button"]')]
+    .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+  const findNew = () => {
+    const els = visibleBtns();
+    return els.find((el) => /^\\s*(new chat|nayi chat|new conversation|new message)\\s*$/i.test((el.innerText || '').trim()) ||
+        /^\\s*(new chat|nayi chat|new conversation)\\s*$/i.test(el.getAttribute('aria-label') || '')) ||
+      els.find((el) => /new chat|nayi chat|new conversation|start (a )?new/i.test(label(el)));
+  };
+  let match = findNew();
+  if (match) { match.click(); return { ok: true, method: 'new-chat button' }; }
+  // Screenshot me upar "Chats" button hai — use khol kar phir dhundho.
+  const chatsBtn = visibleBtns().find((el) => /^\\s*chats?\\s*$/i.test((el.innerText || '').trim()) ||
+    /^\\s*chats?\\s*$/i.test(el.getAttribute('aria-label') || ''));
+  if (chatsBtn) {
+    chatsBtn.click();
+    await wait(900);
+    match = findNew();
+    if (match) { match.click(); return { ok: true, method: 'Chats khol kar new-chat' }; }
+    // Chats panel ke upar wala + aksar nayi chat hota hai.
+    const plus = visibleBtns().find((el) => {
+      const t = (el.innerText || '').trim();
+      const r = el.getBoundingClientRect();
+      return (t === '+' || /^\\+$/.test(t) || /\\bnew\\b/i.test(el.getAttribute('aria-label') || '')) &&
+        r.top < 220 && r.width <= 90;
+    });
+    if (plus) { plus.click(); return { ok: true, method: 'Chats panel ka + button' }; }
+  }
+  return { ok: false, method: null };
+})()`;
+
+// Page check: sirf ginti aur button label — chat ka text log me NAHI jata.
+const PAGE_CHECK_SCRIPT = `(() => {
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const msgSels = ['[data-message-author-role]', '[data-role]', 'article',
+    '[class*="message" i]', '[class*="bubble" i]'];
+  const msgCounts = {};
+  for (const sel of msgSels) {
+    try { msgCounts[sel] = document.querySelectorAll(sel).length; } catch (e) { msgCounts[sel] = -1; }
+  }
+  const srcKind = (u) => !u ? 'khaali' : u.startsWith('blob:') ? 'blob' :
+    u.startsWith('data:') ? 'data' : /^https?:/.test(u) ? 'https' : 'aur';
+  const media = (sel) => [...document.querySelectorAll(sel)].slice(0, 20).map((el) => {
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+    const src = el.currentSrc || el.src || el.getAttribute('data-src') ||
+      (el.querySelector && el.querySelector('source') ? el.querySelector('source').src : '') || '';
+    return {
+      dikh: Math.round(r.width) + 'x' + Math.round(r.height),
+      asli: (el.naturalWidth || el.videoWidth || 0) + 'x' + (el.naturalHeight || el.videoHeight || 0),
+      src: srcKind(src),
+      srcset: !!(el.getAttribute && el.getAttribute('srcset')),
+      alt: clean(el.alt || '').slice(0, 30),
+    };
   });
-  const label = (el) => (el.innerText || '') + ' ' +
-    (el.getAttribute('aria-label') || '') + ' ' + (el.title || '');
-  const match = visible.find((el) => /^\\s*(new chat|nayi chat|new conversation)\\s*$/i.test((el.innerText || '').trim()) ||
-      /^\\s*(new chat|nayi chat)\\s*$/i.test(el.getAttribute('aria-label') || '')) ||
-    visible.find((el) => /new chat|nayi chat|new conversation/i.test(label(el)));
-  if (match) { match.click(); return true; }
-  return false;
+  const buttons = [];
+  const seenBtn = new Set();
+  for (const el of document.querySelectorAll('button, a, [role="button"]')) {
+    if (!vis(el)) continue;
+    const lab = clean(el.getAttribute('aria-label') || el.title || el.innerText || '').slice(0, 40);
+    if (!lab || lab.length > 40 || seenBtn.has(lab)) continue;
+    seenBtn.add(lab);
+    buttons.push(lab);
+    if (buttons.length >= 50) break;
+  }
+  const composers = [...document.querySelectorAll('textarea, [contenteditable="true"], div[role="textbox"]')]
+    .filter(vis).map((el) => ({
+      tag: el.tagName.toLowerCase(),
+      placeholder: clean(el.placeholder || el.getAttribute('aria-label') || '').slice(0, 40),
+      size: Math.round(el.getBoundingClientRect().width) + 'x' + Math.round(el.getBoundingClientRect().height),
+    }));
+  const fileInputs = [...document.querySelectorAll('input[type="file"]')]
+    .map((i) => i.accept || '(accept khaali)');
+  return {
+    url: location.origin + location.pathname,
+    title: document.title.slice(0, 60),
+    msgCounts,
+    images: media('img'), videos: media('video'), audios: media('audio'),
+    buttons, composers, fileInputs,
+    bodyTextLen: document.body ? document.body.innerText.length : 0,
+  };
 })()`;
 
 function composerFinder() {
@@ -429,8 +549,9 @@ function composerFinder() {
       return r.width > 80 && r.height > 20 && !el.disabled && !el.readOnly;
     });
     visible.sort((a, b) => {
-      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-      return rb.width * rb.height - ra.width * ra.height;
+      const score = (el) => (/message/i.test(el.placeholder || el.getAttribute('aria-label') || '') ? 1e9 : 0) +
+        el.getBoundingClientRect().width * el.getBoundingClientRect().height;
+      return score(b) - score(a);
     });
     const composer = visible[0] || null;
   `;
@@ -672,9 +793,9 @@ async function runAutoHandoff(sourceId, reason, limitKind) {
     await waitForWebviewReady(wv);
     await sleep(1000);
 
-    let newChat = false;
-    try { newChat = await exec(wv, NEW_CHAT_SCRIPT); } catch (_) {}
-    log(newChat ? "Nayi chat khul gayi." : "Nayi chat ka button nahi mila — jo chat khuli hai usi me bhar raha hu, dekh lena.", newChat ? "work" : "bad");
+    let newChat = false, newChatMethod = null;
+    try { const r = await exec(wv, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; newChatMethod = r?.method; } catch (_) {}
+    log(newChat ? `Nayi chat khul gayi (${newChatMethod || "button"}).` : "Nayi chat ka button nahi mila — jo chat khuli hai usi me bhar raha hu, dekh lena. Page check karo dabaa kar screenshot bhejo, selector pakka fix hoga.", newChat ? "work" : "bad");
     if (newChat) await sleep(1800);
 
     // Pehle files attach karo, phir text — text me likha jayega kya attach hua.
@@ -755,6 +876,28 @@ $("run-auto-now").onclick = () => {
   runAutoHandoff(activeId, "Haath se chalaya —", null);
 };
 
+$("page-check").onclick = async () => {
+  const acc = accounts.find((a) => a.id === activeId);
+  if (!acc) { notice("Pehle account jodo bhai."); return; }
+  log(`Page check chal raha hai — "${acc.name}"…`, "work");
+  let r = null;
+  try { r = await exec(ensureWebview(acc), PAGE_CHECK_SCRIPT, 10000); }
+  catch (e) { log(`Page check fail: ${e.message}. Page dobara load karke phir try karo.`, "bad"); return; }
+  const fmtMedia = (list) => list.length
+    ? list.map((m) => `${m.dikh} (asli ${m.asli}, ${m.src}${m.srcset ? ", srcset" : ""}${m.alt ? ", alt: " + m.alt : ""})`).join(" | ")
+    : "koi nahi";
+  log(`Page check "${acc.name}": ${r.url} — page text ${r.bodyTextLen} akshar.`, "work");
+  log("Message wale hisse: " + Object.entries(r.msgCounts).map(([k, v]) => `${k} = ${v}`).join(", "), "work");
+  log(`Photo ${r.images.length}: ${fmtMedia(r.images)}`, r.images.length ? "work" : "bad");
+  log(`Video ${r.videos.length}: ${fmtMedia(r.videos)}`, r.videos.length ? "work" : "bad");
+  log(`Audio ${r.audios.length}: ${fmtMedia(r.audios)}`, r.audios.length ? "work" : "bad");
+  log("Button mile: " + (r.buttons.join(" | ") || "koi nahi"), "work");
+  log("Chat box: " + (r.composers.length
+    ? r.composers.map((c) => `${c.tag} "${c.placeholder}" ${c.size}`).join(" | ") : "NAHI MILA"), r.composers.length ? "good" : "bad");
+  log("File attach input: " + (r.fileInputs.length ? r.fileInputs.join(" | ") : "koi nahi (attach drop/paste se hoga)"), "work");
+  notice("Page check ho gaya bhai.\nRight side Activity log ka screenshot bhej do — usi se photo/nayi-chat wala selector pakka fix hoga.");
+};
+
 // ---- Har account par nazar: limit + usage (background accounts bhi) ----
 let scanning = false;
 async function scanAllAccounts() {
@@ -764,9 +907,24 @@ async function scanAllAccounts() {
     for (const acc of accounts) {
       const wv = webviews.get(acc.id);
       if (!wv) continue;
-      let scan = null;
-      try { scan = await exec(wv, SCAN_SCRIPT, 5000); } catch (_) { continue; }
-      if (!scan?.text) continue;
+      let scan = null, scanErr = null;
+      try { scan = await exec(wv, SCAN_SCRIPT, 5000); } catch (e) { scanErr = e; }
+      if (!scan?.text) {
+        const h = scanHealth[acc.id] || (scanHealth[acc.id] = { fails: 0, since: Date.now(), logged: false });
+        h.fails++;
+        const stuckSec = Math.round((Date.now() - h.since) / 1000);
+        if (h.fails >= 3 && statusById[acc.id]?.state === "unknown") {
+          statusById[acc.id] = { state: "unknown", usage: [],
+            note: `Page jawab nahi de raha (${stuckSec}s) — Page dobara load dabao` };
+          renderAccounts();
+        }
+        if (h.fails >= 5 && !h.logged) {
+          h.logged = true;
+          log(`"${acc.name}" ka page ${stuckSec} second se jawab nahi de raha${scanErr ? " (" + scanErr.message + ")" : " (page khaali hai)"}. Us account par jaakar Page dobara load dabao, phir Page check karo.`, "bad");
+        }
+        continue;
+      }
+      delete scanHealth[acc.id];
       const { limit, usage } = await window.handoff.autoAnalyze(scan.text);
       const prev = statusById[acc.id] || { state: "unknown", usage: [] };
       const next = {
@@ -885,7 +1043,7 @@ $("switch-paste").onclick = async () => {
   await waitForWebviewReady(wv);
   await sleep(800);
   let newChat = false;
-  try { newChat = await exec(wv, NEW_CHAT_SCRIPT); } catch (_) {}
+  try { const r = await exec(wv, NEW_CHAT_SCRIPT, 10000); newChat = r === true || !!r?.ok; } catch (_) {}
   if (newChat) await sleep(1500);
   let result = null;
   try { result = await exec(wv, pasteScript(text), 10000); } catch (_) {}
