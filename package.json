@@ -28,7 +28,7 @@
       }
     ]
   },
-  "description": "Apna handoff software v3: limit aate hi sirf last video ka saaf package photo/video ke saath dusre Muse account me, in-app update",
+  "description": "Apna handoff software v4: page WebContentsView me poora khulta hai, limit aate hi sirf last video ka package photo/video ke saath dusre Muse account me, in-app update",
   "devDependencies": {
     "electron": "^31.0.0",
     "electron-builder": "^26.0.12",
@@ -43,7 +43,7 @@
     "test": "node --test",
     "build:release": "electron-builder --win nsis --publish always"
   },
-  "version": "0.3.5",
+  "version": "0.4.0",
   "author": "apna-handoff",
   "dependencies": {
     "electron-updater": "^6.3.9"
