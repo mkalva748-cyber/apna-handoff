@@ -35,7 +35,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          gh release create "v$VERSION" dist/*.exe dist/*.blockmap dist/latest.yml --title "$VERSION" --notes "Apna Handoff $VERSION"
+          ls -la dist
+          gh release create "v$VERSION" dist/*.exe dist/*.exe.blockmap dist/latest.yml --title "$VERSION" --notes "Apna Handoff $VERSION"
 
       - name: .exe download ke liye bhi rakho
         uses: actions/upload-artifact@v4
