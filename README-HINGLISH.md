@@ -98,3 +98,22 @@ syntax check bhi pass.
 - PC + app chalu ho to user online na ho tab bhi auto handoff chalega.
   App band ho ya PC sleep par ho to nahi chalega.
 - Manual package backup ke roop me right side neeche band (collapsible) hai.
+
+## v3 (0.3.0) — Saaf package + photo/video attach
+
+Asli test me package me purani baatein aur kachra gaya, photo attach nahi
+hui. v3 me:
+- **Sirf last video:** limit message se peeche jaakar user ke us video wale
+  pehle instruction se package shuru hota hai, usse pehle ki baatein kat
+  jati hain. "You:"/"Muse:"/"See more" jaisa UI kachra saaf hota hai.
+  Package chhota aur hisso me hai: Topic, Changes, Script (poora, limit ke
+  baad bana ho tab bhi), Plan, Kahan ruki, Attach hui files.
+- **Photo/video/audio apne aap:** chat ki reference photo, ruki video ka
+  last frame (aur ho sake to video file), voice sample — page ke andar hi
+  uthakar package folder me save hote hain aur dusre account ki nayi chat
+  me attach kiye jate hain (file input / drop / paste, jo chale).
+- **Auto-send** tabhi hota hai jab attach ho jaye ya koshish log ho jaye.
+  Package text me likha hota hai kaunsi files attach hui, kaunsi nahi.
+- Attach fail ho to Activity log me wajah dikhti hai aur right side
+  **"Package folder kholo"** button se folder khol kar files haath se
+  attach kar sakte ho.
